@@ -7,6 +7,9 @@
  * surprise-removed when detached or folded behind the tablet so Windows 11
  * natively enters tablet posture and shows the touch keyboard taskbar icon.
  */
+#if defined(__clang__) && defined(__aarch64__) && defined(_MSC_VER)
+#pragma clang attribute push (__attribute__((target("nofp,nosimd"))), apply_to = function)
+#endif
 #include <string.h>
 #include "NanosicBridge.h"
 #include "Wn8030.h"
@@ -40,8 +43,8 @@ static const uint8_t g_PtpThqaBlob[256] = {
     0x75, 0x06, 0x95, 0x01, 0x81, 0x03, /*   Padding (6 bits) */ \
     0x09, 0x51, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x35, 0x00, 0x46, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, /* Contact ID */ \
     0x05, 0x01, 0x55, 0x0D, 0x65, 0x13, /*   Generic Desktop, UnitExp -3, English Linear (0.001 in) */ \
-    0x09, 0x30, 0x15, 0x00, 0x26, 0xE7, 0x0B, 0x35, 0x00, 0x46, 0x61, 0x0E, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, /* X: 0..3047, 3.681 in */ \
-    0x09, 0x31, 0x15, 0x00, 0x26, 0xEF, 0x07, 0x35, 0x00, 0x46, 0x89, 0x08, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, /* Y: 0..2031, 2.185 in */ \
+    0x09, 0x30, 0x15, 0x00, 0x26, 0x38, 0x5F, 0x35, 0x00, 0x46, 0x61, 0x0E, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, /* X: 0..24376 (8x), 3.681 in */ \
+    0x09, 0x31, 0x15, 0x00, 0x26, 0x78, 0x3F, 0x35, 0x00, 0x46, 0x89, 0x08, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, /* Y: 0..16248 (8x), 2.185 in */ \
     0x55, 0x00, 0x65, 0x00, \
     0xC0
 
@@ -237,21 +240,17 @@ static NTSTATUS NanosicHidBindParent(PDEVICE_OBJECT NextDev, NANOSIC_HID_BRIDGE 
     }
     if (!NT_SUCCESS(st))
         return st;
-    if (iosb.Information < NANOSIC_BRIDGE_V1_SIZE ||
+    if (iosb.Information < sizeof(*out) ||
         out->magic != NANOSIC_BRIDGE_MAGIC ||
-        !out->parent_ctx || !out->attach_slot || !out->detach_slot)
+        out->version != NANOSIC_BRIDGE_VERSION ||
+        !out->parent_ctx || !out->attach_slot || !out->detach_slot ||
+        !out->read_ready)
         return STATUS_INVALID_DEVICE_REQUEST;
-    if (out->version == NANOSIC_BRIDGE_VERSION_V1) {
-        out->get_backlight = NULL;
-    } else if (out->version != NANOSIC_BRIDGE_VERSION || iosb.Information < sizeof(*out)) {
-        return STATUS_INVALID_DEVICE_REQUEST;
-    }
     return STATUS_SUCCESS;
 }
 
 static VOID NanosicHidStop(NANOSIC_HID_EXT *ext) {
-    if (ext->bound) {
-        ext->bound = FALSE;
+    if (__atomic_exchange_n(&ext->bound, FALSE, __ATOMIC_SEQ_CST)) {
         ext->bridge.detach_slot(ext->bridge.parent_ctx, ext->bridge.pdo_gen, &ext->read);
     }
     hid_stop_reads(&ext->read, STATUS_DEVICE_NOT_READY);
@@ -353,7 +352,13 @@ static NTSTATUS NanosicHidInternalIoctl(PDEVICE_OBJECT Dev, PIRP Irp) {
             st = STATUS_SUCCESS; info = 1U + sizeof(g_PtpThqaBlob);
         }
     } else if (code == IOCTL_HID_READ_REPORT) {
-        return hid_queue_read(&ext->read, Irp);
+        st = hid_queue_read(&ext->read, Irp);
+        if (st == STATUS_PENDING &&
+            __atomic_load_n(&ext->bound, __ATOMIC_ACQUIRE) &&
+            ext->bridge.read_ready) {
+            ext->bridge.read_ready(ext->bridge.parent_ctx);
+        }
+        return st;
     }
 
     hid_complete_irp(Irp, st, info);
@@ -373,7 +378,7 @@ static NTSTATUS NanosicHidPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                 st = NanosicHidBindParent(h->NextDeviceObject, &ext->bridge);
                 if (NT_SUCCESS(st)) {
                     hid_enable_read(&ext->read);
-                    ext->bound = TRUE;
+                    __atomic_store_n(&ext->bound, TRUE, __ATOMIC_RELEASE);
                     ext->bridge.attach_slot(ext->bridge.parent_ctx, ext->bridge.pdo_gen, &ext->read);
                 }
             }
@@ -426,3 +431,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     HID_MINIDRIVER_REGISTRATION reg = { 1, DriverObject, RegistryPath, sizeof(NANOSIC_HID_EXT), FALSE, {0} };
     return HidRegisterMinidriver(&reg);
 }
+
+#if defined(__clang__) && defined(__aarch64__) && defined(_MSC_VER)
+#pragma clang attribute pop
+#endif

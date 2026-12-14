@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#if defined(__clang__) && defined(__aarch64__) && defined(_MSC_VER)
+#pragma clang attribute push (__attribute__((target("nofp,nosimd"))), apply_to = function)
+#endif
 #include "GeniI2c.h"
 
 static uint32_t rd(GeniI2c *g, uint32_t reg) {return g->io.read(g->io.ctx, reg);}
@@ -296,3 +299,7 @@ int geni_i2c_timeout(GeniI2c *g)
         return GeniPending;
     }
 }
+
+#if defined(__clang__) && defined(__aarch64__) && defined(_MSC_VER)
+#pragma clang attribute pop
+#endif

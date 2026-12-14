@@ -87,15 +87,18 @@ static NTSTATUS sim_hid_get_feature_backlight(
     return st;
 }
 
-static void test_bridge_v1_v2_abi(void) {
+static void test_bridge_v1_v2_v3_abi(void) {
     assert(NANOSIC_BRIDGE_VERSION_V1 == 1U);
-    assert(NANOSIC_BRIDGE_VERSION == 2U);
+    assert(NANOSIC_BRIDGE_VERSION_V2 == 2U);
+    assert(NANOSIC_BRIDGE_VERSION == 3U);
     assert(NANOSIC_VENDOR_ID == 0x15D9U);
     assert(NANOSIC_PRODUCT_ID == 0x00A3U);
     assert(REPORT_ID_BACKLIGHT == 0x1FU);
     assert(NANOSIC_BRIDGE_V1_SIZE > 0U);
-    assert(NANOSIC_BRIDGE_V1_SIZE < sizeof(NANOSIC_HID_BRIDGE));
-    assert(sizeof(NANOSIC_HID_BRIDGE) - NANOSIC_BRIDGE_V1_SIZE == sizeof(void *));
+    assert(NANOSIC_BRIDGE_V1_SIZE < NANOSIC_BRIDGE_V2_SIZE);
+    assert(NANOSIC_BRIDGE_V2_SIZE < sizeof(NANOSIC_HID_BRIDGE));
+    assert(NANOSIC_BRIDGE_V2_SIZE - NANOSIC_BRIDGE_V1_SIZE == sizeof(void *));
+    assert(sizeof(NANOSIC_HID_BRIDGE) - NANOSIC_BRIDGE_V2_SIZE == sizeof(void *));
 
     /* Simulated v1 parent response (only copies NANOSIC_BRIDGE_V1_SIZE bytes) */
     NANOSIC_HID_BRIDGE child_buf;
@@ -106,16 +109,17 @@ static void test_bridge_v1_v2_abi(void) {
     v1_parent.version = NANOSIC_BRIDGE_VERSION_V1;
     v1_parent.set_backlight = mock_set_backlight;
 
-    /* Child clears struct before v1 copy so get_backlight stays NULL */
+    /* Child clears struct before v1 copy so get_backlight and read_ready stay NULL */
     memset(&child_buf, 0, sizeof(child_buf));
     memcpy(&child_buf, &v1_parent, NANOSIC_BRIDGE_V1_SIZE);
     assert(child_buf.version == NANOSIC_BRIDGE_VERSION_V1);
     assert(child_buf.set_backlight == mock_set_backlight);
     assert(child_buf.get_backlight == NULL);
+    assert(child_buf.read_ready == NULL);
 
     uint8_t pkt[2] = { REPORT_ID_BACKLIGHT, 0U };
     assert(sim_hid_get_feature_backlight(&child_buf, pkt, sizeof(pkt)) == STATUS_DEVICE_NOT_READY_HOST);
-    printf("[PASS] test_bridge_v1_v2_abi\n");
+    printf("[PASS] test_bridge_v1_v2_v3_abi\n");
 }
 
 static void test_backlight_feature_roundtrip_and_bounds(void) {
@@ -166,7 +170,7 @@ static void test_backlight_feature_roundtrip_and_bounds(void) {
 }
 
 int main(void) {
-    test_bridge_v1_v2_abi();
+    test_bridge_v1_v2_v3_abi();
     test_backlight_feature_roundtrip_and_bounds();
     printf("ALL 2 backlight_hid HOST SUITES PASSED!\n");
     return 0;

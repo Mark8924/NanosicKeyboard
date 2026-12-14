@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#if defined(__clang__) && defined(__aarch64__) && defined(_MSC_VER)
+#pragma clang attribute push (__attribute__((target("nofp,nosimd"))), apply_to = function)
+#endif
 #include "Wn8030.h"
 
 static uint32_t le32(const uint8_t *p) {return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;}
@@ -303,4 +306,8 @@ unsigned wn8030_pointer_report(struct wn8030_pointer *state, const uint8_t touch
     out[6] = (uint8_t)(int8_t)sy; out[7] = (uint8_t)(int8_t)sx;
     return WN8030_POINTER_REPORT;
 }
+
+#if defined(__clang__) && defined(__aarch64__) && defined(_MSC_VER)
+#pragma clang attribute pop
+#endif
 

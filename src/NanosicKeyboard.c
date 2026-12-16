@@ -27,12 +27,39 @@
 #include "QcomRpmh.h"
 #include "TouchBoard.h"
 #include "Wn8030.h"
+#include "NanosicTouchSmooth.h"
+#include "NanosicTouchMode.h"
 #include "QcomDevAuth.h"
 #include "NanosicSlatePosture.h"
 
 #ifndef NANOSIC_VERBOSE_LOG
 #define NANOSIC_VERBOSE_LOG 0
 #endif
+
+typedef struct _EX_TIMER *PEX_TIMER;
+typedef VOID (NTAPI *PEXT_CALLBACK)(PEX_TIMER,PVOID);
+DLLIMPORT PEX_TIMER NTAPI ExAllocateTimer(PEXT_CALLBACK,PVOID,ULONG);
+DLLIMPORT BOOLEAN NTAPI ExSetTimer(PEX_TIMER,LONGLONG,LONGLONG,PVOID);
+DLLIMPORT BOOLEAN NTAPI ExCancelTimer(PEX_TIMER,PVOID);
+DLLIMPORT BOOLEAN NTAPI ExDeleteTimer(PEX_TIMER,BOOLEAN,BOOLEAN,PVOID);
+DLLIMPORT PVOID NTAPI KeGetCurrentThread(VOID);
+DLLIMPORT KPRIORITY NTAPI KeSetPriorityThread(PVOID,KPRIORITY);
+DLLIMPORT NTSTATUS NTAPI ZwWaitForSingleObject(HANDLE,BOOLEAN,PLARGE_INTEGER);
+#define EX_TIMER_HIGH_RESOLUTION 4U
+#define LOW_REALTIME_PRIORITY 16
+#define CFG 0x800U
+#define PUB 0x1000U
+#define FIX 0x2000U
+#define CMD 0x4000U
+#define PROBE 0x8000U
+#define RESET_SLATE 0x10000U
+#define NANOSIC_EVENT_TP_MODE    0x20000U /* input thread */
+#define NANOSIC_EVENT_TP_REFRESH 0x40000U /* maintenance thread */
+#define NANOSIC_EVENT_TP_SAVE    0x80000U
+#define RD(x) __atomic_load_n(&(x),__ATOMIC_ACQUIRE)
+#define WR(x,y) __atomic_store_n(&(x),(y),__ATOMIC_RELEASE)
+#define ADD(x,y) __atomic_fetch_or(&(x),(y),__ATOMIC_SEQ_CST)
+#define TAKE(x) __atomic_exchange_n(&(x),0U,__ATOMIC_SEQ_CST)
 
 #define NANOSIC_CMD_DB_BASE     0x81C60000ULL
 #define NANOSIC_CMD_DB_SIZE     0x20000U
@@ -54,6 +81,7 @@
 #define NANOSIC_EVENT_WATCHDOG  0x80U
 #define NANOSIC_EVENT_AUTH_TOKEN 0x100U
 #define NANOSIC_EVENT_BUS       0x200U
+#define NANOSIC_EVENT_TOUCH     0x400U
 #define NANOSIC_DETACH_DEBOUNCE_MS 300LL
 
 /* GUID_CONSOLE_DISPLAY_STATE = {6fe69556-704a-47a0-8f24-c28d936fda47} (0=all displays off / Modern Standby, 1=on, 2=dim) */
@@ -83,8 +111,8 @@ static const uint8_t kGuidLaptopSlateInterface[16] = {
 typedef struct _NANOSIC_PTP_FINGER {
     uint8_t  flags;         /* bit 0 = confidence, bit 1 = tip switch */
     uint8_t  contact_id;
-    uint16_t x;             /* 0 .. 3047 */
-    uint16_t y;             /* 0 .. 2031 (top-left origin) */
+    uint16_t x;             /* 0 .. 3047 native, 24376 smoothed */
+    uint16_t y;             /* 0 .. 2031 native, 16248 smoothed */
 } NANOSIC_PTP_FINGER;
 
 typedef struct _NANOSIC_PTP_REPORT {
@@ -97,6 +125,11 @@ typedef struct _NANOSIC_PTP_REPORT {
 #pragma pack(pop)
 
 _Static_assert(sizeof(NANOSIC_PTP_REPORT) == 23U, "NANOSIC_PTP_REPORT size mismatch");
+_Static_assert(NTS_X == WN8030_TOUCHPAD_X_MAX, "WN8030 X range mismatch");
+_Static_assert(NTS_Y == WN8030_TOUCHPAD_Y_MAX, "WN8030 Y range mismatch");
+_Static_assert(NTS_N == WN8030_TOUCHPAD_FINGERS, "WN8030 finger count mismatch");
+_Static_assert(NTS_BYTES == sizeof(NANOSIC_PTP_REPORT), "PTP report size mismatch");
+_Static_assert(NTS_XMAX <= 32767 && NTS_YMAX <= 32767, "PTP logical range exceeds descriptor encoding");
 
 typedef struct _NANOSIC_EXT {
     ULONG          magic;
@@ -109,10 +142,13 @@ typedef struct _NANOSIC_EXT {
     ULONG          child_gen_seq;
     BOOLEAN        child_present;
     BOOLEAN        child_recreate_pending;
+    BOOLEAN        child_deleting; /* Keep instance ID reserved until IoDeleteDevice returns */
+    BOOLEAN        skip_ptp_sync;  /* First PTP negotiation after descriptor-only recreation */
     BOOLEAN        pogo_confirmed;        /* Confirmed physical POGO keyboard presence for child PDO */
     NANOSIC_SLATE_STATE slate;            /* PNP0C60 Laptop/Slate posture reconciler */
-    HID_READ_SLOT *active_hid_slot;       /* Protected by IoAcquireCancelSpinLock */
-    ULONG          active_hid_gen;        /* Protected by IoAcquireCancelSpinLock */
+    NANOSIC_HID_BINDING binding;          /* Protected by IoAcquireCancelSpinLock */
+    BOOLEAN        tp_smooth_desired;      /* Atomic, immediately visible to GET_FEATURE */
+    BOOLEAN        tp_smooth_active;       /* Written under bus + slot locks by input thread */
     KEVENT         bus_ev;                /* Wakes keepalive thread for 300 ms detach/fold debounce */
     volatile LONGLONG bus_debounce_deadline;
     volatile LONGLONG boot_grace_deadline; /* 1000 ms post-boot POGO confirm window before declaring Tablet */
@@ -124,12 +160,22 @@ typedef struct _NANOSIC_EXT {
     GeniI2c        bus;
     PKINTERRUPT    irq_obj;
     KDPC           irq_dpc;
-    PIO_WORKITEM   work_item;
+
+    HANDLE input_thread;
+    KEVENT input_ev;
+    PEX_TIMER timer;
+    volatile ULONG jobs,probe_seq;
+    ULONG wd_seq;
+    volatile LONG gate;
+    BOOLEAN initialized;
+    uint64_t last_touch;
+    uint8_t cmd[1+WN8030_COMMAND_BYTES];
+    ULONG cmdlen;
     EX_RUNDOWN_REF work_rundown;
     volatile ULONG work_events;
     volatile ULONG pending_irqs;
     volatile LONG  started;
-    volatile LONG  work_queued;
+
     volatile LONG  in_d3;
     volatile LONG  in_s0ix;
     volatile LONG  stopping;
@@ -166,9 +212,22 @@ typedef struct _NANOSIC_EXT {
     volatile uint8_t input_mode;          /* 0 = Mouse (0x1A), 3 = Windows PTP (0x19) */
     volatile uint8_t selective_reporting; /* bit 0 = surface, bit 1 = button */
     struct wn8030_pointer pointer;
+    NtsState       smooth;
     NANOSIC_PTP_FINGER prev_ptp[WN8030_TOUCHPAD_FINGERS];
     uint8_t        prev_ptp_count;
     uint8_t        prev_ptp_buttons;
+    ULONG          tp_gen;                /* Worker snapshot of active_hid_gen */
+    ULONG          tp_seen;               /* Worker-owned binding generation */
+    volatile LONG  tp_wait;               /* Set when HID read unavailable for TP delivery */
+    uint8_t        tp_mode;
+    uint8_t        tp_sel;
+    uint8_t        tp_held;
+    uint8_t        tp_block;
+    uint8_t        mouse_up;
+    uint8_t        mouse_buttons;
+    LONGLONG       irq_qpc[64];           /* ISR QPC ring indexed by irq_count & 63 */
+    ULONG          irq_next;              /* Next IRQ sequence consumed by worker */
+    BOOLEAN        irq_uncertain;         /* Fallback to read-done QPC until drained */
     /* Xiaomi MiAuth offline authentication (WN8012 <-> QTEE devauth.mbn + UFS RPMB) */
     KEVENT         auth_wake_ev;
     PVOID          auth_thread;
@@ -185,8 +244,23 @@ typedef struct _NANOSIC_EXT {
     volatile ULONG auth_req_count;
     volatile ULONG auth_ok_count;
     volatile ULONG auth_err_count;
-    ULONG          auth_log_count;
+    ULONG auth_log_count;
 } NANOSIC_EXT;
+
+static void tp_wake(PVOID);
+
+static int asleep(NANOSIC_EXT *e) { return RD(e->stopping) || RD(e->in_d3) || RD(e->in_s0ix); }
+
+static void maint(NANOSIC_EXT *e, ULONG bits) {
+    if (!RD(e->started)) return;
+    ADD(e->jobs, bits);
+    KeSetEvent(&e->bus_ev, 0, FALSE);
+}
+
+static int claim(NANOSIC_EXT *e, LONG who) {
+    LONG z = 0;
+    return __atomic_compare_exchange_n(&e->gate, &z, who, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
 
 typedef struct _NANOSIC_PDO_EXT {
     ULONG        magic;
@@ -196,6 +270,8 @@ typedef struct _NANOSIC_PDO_EXT {
     BOOLEAN      present;
     BOOLEAN      reported_to_pnp;
     BOOLEAN      surprise_removed;
+    BOOLEAN      force_recreate;
+    BOOLEAN      tp_smooth_active; /* Immutable after publication */
 } NANOSIC_PDO_EXT;
 
 static inline BOOLEAN is_pdo(PDEVICE_OBJECT Dev) {
@@ -291,11 +367,16 @@ static void nanosic_set_touchpad(NANOSIC_EXT *ext, BOOLEAN enable) {
     nanosic_write_cmd(ext, 0x21U, enable ? 1U : 0U);
 }
 
+static ULONG nanosic_read_queue_count(NANOSIC_EXT *ext);
+
 static BOOLEAN nanosic_complete_hid_report(NANOSIC_EXT *ext, const uint8_t *src, size_t len) {
     KIRQL irql;
     PIRP irp = NULL;
+    BOOLEAN tp = (len > 0U) && (src[0] == REPORT_ID_TOUCHPAD || src[0] == REPORT_ID_MOUSE);
     IoAcquireCancelSpinLock(&irql);
-    HID_READ_SLOT *slot = ext->active_hid_slot;
+    HID_READ_SLOT *slot = tp
+        ? nanosic_touch_slot(&ext->binding, ext->tp_seen, ext->tp_gen, ext->tp_smooth_active)
+        : ext->binding.active_hid_slot;
     if (slot && slot->Active && slot->Count > 0) {
         irp = slot->Irps[0];
         for (ULONG j = 1; j < slot->Count; ++j)
@@ -303,6 +384,9 @@ static BOOLEAN nanosic_complete_hid_report(NANOSIC_EXT *ext, const uint8_t *src,
         slot->Count--;
         slot->Irps[slot->Count] = NULL;
         irp->CancelRoutine = NULL;
+    }
+    if (tp && !irp && slot && (ext->tp_smooth_active || src[0] == REPORT_ID_MOUSE)) {
+        __atomic_store_n(&ext->tp_wait, 1, __ATOMIC_SEQ_CST);
     }
     IoReleaseCancelSpinLock(irql);
     if (!irp) {
@@ -320,16 +404,23 @@ static BOOLEAN nanosic_complete_hid_report(NANOSIC_EXT *ext, const uint8_t *src,
         irp->IoStatus.Status = STATUS_BUFFER_TOO_SMALL;
         irp->IoStatus.Information = 0;
     }
+    BOOLEAN ok = (irp->IoStatus.Status == STATUS_SUCCESS);
+    if (!ok && tp) {
+        __atomic_store_n(&ext->tp_wait, 1, __ATOMIC_SEQ_CST);
+    }
     IoCompleteRequest(irp, IO_NO_INCREMENT);
-    return TRUE;
+    if (!ok && tp && nanosic_read_queue_count(ext)) {
+        __atomic_fetch_or(&ext->work_events, NANOSIC_EVENT_TOUCH, __ATOMIC_SEQ_CST);
+    }
+    return ok;
 }
 
 static ULONG nanosic_read_queue_count(NANOSIC_EXT *ext) {
     KIRQL irql;
     ULONG cnt = 0;
     IoAcquireCancelSpinLock(&irql);
-    if (ext->active_hid_slot)
-        cnt = ext->active_hid_slot->Count;
+    if (ext->binding.active_hid_slot)
+        cnt = ext->binding.active_hid_slot->Count;
     IoReleaseCancelSpinLock(irql);
     return cnt;
 }
@@ -337,14 +428,13 @@ static ULONG nanosic_read_queue_count(NANOSIC_EXT *ext) {
 static VOID nanosic_clear_active_slot(NANOSIC_EXT *ext, ULONG gen) {
     KIRQL irql;
     IoAcquireCancelSpinLock(&irql);
-    if (ext->active_hid_slot && (gen == 0U || ext->active_hid_gen == gen)) {
-        ext->active_hid_slot = NULL;
-        ext->active_hid_gen = 0U;
-    }
+    if (nanosic_unbind_slot(&ext->binding, gen, NULL))
+        WR(ext->input_mode, PTP_INPUT_MODE_MOUSE);
     IoReleaseCancelSpinLock(irql);
+    tp_wake(ext);
 }
 
-/* Must be called at PASSIVE_LEVEL (from NanosicIrqWork or NanosicStop).
+/* Called at PASSIVE_LEVEL by maintenance or the retiring PDO after deletion.
  * Never triggers 0xCA duplicate PDO: if an old NANO8030\HIDKBD\0 PDO is still
  * finishing IRP_MN_REMOVE_DEVICE, sets child_recreate_pending so the PDO's
  * IRP_MN_REMOVE_DEVICE immediately recreates it after IoDeleteDevice(). */
@@ -354,6 +444,11 @@ static VOID nanosic_bus_set_child(NANOSIC_EXT *ext, BOOLEAN online) {
 
     if (online) {
         KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->bus_lock);
+        if (ext->child_deleting) {
+            ext->child_recreate_pending = TRUE;
+            KeReleaseSpinLock(&ext->bus_lock, irql);
+            return;
+        }
         if (ext->child_present) {
             ext->child_recreate_pending = FALSE;
             KeReleaseSpinLock(&ext->bus_lock, irql);
@@ -361,7 +456,8 @@ static VOID nanosic_bus_set_child(NANOSIC_EXT *ext, BOOLEAN online) {
         }
         if (ext->child_pdo != NULL) {
             NANOSIC_PDO_EXT *pext = get_pdo_ext(ext->child_pdo);
-            if (!pext->surprise_removed) {
+            if (nanosic_can_reuse(pext->surprise_removed, pext->force_recreate,
+                                  pext->tp_smooth_active, ext->tp_smooth_active)) {
                 /* PnP hasn't torn down the old PDO yet — reuse it in-place cleanly */
                 pext->present = TRUE;
                 ext->child_present = TRUE;
@@ -406,7 +502,10 @@ static VOID nanosic_bus_set_child(NANOSIC_EXT *ext, BOOLEAN online) {
         pdo->Flags &= ~DO_DEVICE_INITIALIZING;
 
         irql = KeAcquireSpinLockRaiseToDpc(&ext->bus_lock);
-        if (ext->child_pdo != NULL || !__atomic_load_n(&ext->started, __ATOMIC_ACQUIRE)) {
+        /* PnP and maintenance can race to publish. Recheck physical presence
+         * and the instance reservation after allocating outside the lock. */
+        if (ext->child_pdo || ext->child_deleting || !RD(ext->started) ||
+            !RD(ext->pogo_confirmed) || RD(ext->tablet_mode)) {
             KeReleaseSpinLock(&ext->bus_lock, irql);
             IoDeleteDevice(pdo);
             return;
@@ -414,6 +513,7 @@ static VOID nanosic_bus_set_child(NANOSIC_EXT *ext, BOOLEAN online) {
         ext->child_gen_seq++;
         if (ext->child_gen_seq == 0U) ext->child_gen_seq = 1U;
         pext->pdo_gen = ext->child_gen_seq;
+        pext->tp_smooth_active = ext->tp_smooth_active;
         ext->child_pdo = pdo;
         ext->child_present = TRUE;
         ext->child_recreate_pending = FALSE;
@@ -436,6 +536,7 @@ static VOID nanosic_bus_set_child(NANOSIC_EXT *ext, BOOLEAN online) {
             if (ext->child_pdo != NULL) {
                 NANOSIC_PDO_EXT *pext = get_pdo_ext(ext->child_pdo);
                 old_gen = pext->pdo_gen;
+                WR(ext->skip_ptp_sync, pext->force_recreate);
                 pext->present = FALSE;
                 if (!pext->reported_to_pnp) {
                     /* PnP never saw this PDO, so delete it immediately */
@@ -458,6 +559,20 @@ static VOID nanosic_bus_set_child(NANOSIC_EXT *ext, BOOLEAN online) {
 #endif
         }
     }
+}
+
+/* A descriptor change does not represent a hinge or POGO transition.
+ * Keep normal bus policy and the permanent slate PDO out of this path. */
+static void nanosic_refresh_hid_child(NANOSIC_EXT *ext) {
+    KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->bus_lock);
+    BOOLEAN cycle = ext->child_present && ext->child_pdo &&
+                    get_pdo_ext(ext->child_pdo)->force_recreate;
+    KeReleaseSpinLock(&ext->bus_lock, irql);
+
+    if (!cycle) return;
+    nanosic_bus_set_child(ext, FALSE);
+    if (RD(ext->started) && RD(ext->pogo_confirmed) && !RD(ext->tablet_mode))
+        nanosic_bus_set_child(ext, TRUE);
 }
 
 static void nanosic_append_str(char *dst, size_t *pos, size_t cap, const char *s);
@@ -498,13 +613,18 @@ static int8_t nanosic_read_slate_mode(void) {
     return (int8_t)info.data;
 }
 
-static int8_t nanosic_read_slate_policy(void) {
-    static const WCHAR key_path[] = L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\NanosicKeyboard\\Parameters";
-    static const WCHAR value_name[] = L"SlatePolicy";
+static const WCHAR kParametersKey[] = L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\NanosicKeyboard\\Parameters";
+static const WCHAR kTouchpadSmooth[] = L"TouchpadSmooth";
+#define NANOSIC_KEY_SET_VALUE 2U
+DLLIMPORT NTSTATUS NTAPI ZwCreateKey(PHANDLE, ULONG, POBJECT_ATTRIBUTES, ULONG,
+                                     PUNICODE_STRING, ULONG, PULONG);
+DLLIMPORT NTSTATUS NTAPI ZwSetValueKey(HANDLE, PUNICODE_STRING, ULONG, ULONG, PVOID, ULONG);
+
+static ULONG nanosic_read_parameter(const WCHAR *value_name) {
     UNICODE_STRING key, value;
     OBJECT_ATTRIBUTES oa;
     HANDLE h = NULL;
-    RtlInitUnicodeString(&key, key_path);
+    RtlInitUnicodeString(&key, kParametersKey);
     InitializeObjectAttributes(&oa, &key, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     if (!NT_SUCCESS(ZwOpenKey(&h, SLATE_KEY_QUERY_VALUE, &oa)))
         return 0;
@@ -516,9 +636,32 @@ static int8_t nanosic_read_slate_policy(void) {
                                   &info, sizeof(info), &returned);
     ZwClose(h);
     if (!NT_SUCCESS(st) || returned < sizeof(info) || info.type != SLATE_REG_DWORD ||
-        info.data_length != sizeof(info.data) || info.data > 2U)
+        info.data_length != sizeof(info.data))
         return 0;
-    return (int8_t)info.data; /* 0=Auto(hardware), 1=Lock Desktop(1), 2=Lock Tablet(0) */
+    return info.data;
+}
+
+static int8_t nanosic_read_slate_policy(void) {
+    ULONG policy = nanosic_read_parameter(L"SlatePolicy");
+    return policy <= 2U ? (int8_t)policy : 0;
+}
+
+/* Never perform registry I/O in a HID callback or on the RT input path. */
+static void nanosic_save_touchpad_smooth(NANOSIC_EXT *ext) {
+    UNICODE_STRING key, value;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE h = NULL;
+    ULONG enabled = RD(ext->tp_smooth_desired);
+    RtlInitUnicodeString(&key, kParametersKey);
+    InitializeObjectAttributes(&oa, &key, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    NTSTATUS st = ZwCreateKey(&h, NANOSIC_KEY_SET_VALUE, &oa, 0, NULL, 0, NULL);
+    if (NT_SUCCESS(st)) {
+        RtlInitUnicodeString(&value, kTouchpadSmooth);
+        st = ZwSetValueKey(h, &value, 0, SLATE_REG_DWORD, &enabled, sizeof(enabled));
+        ZwClose(h);
+    }
+    if (!NT_SUCCESS(st))
+        ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "TouchpadSmooth: registry write failed\r\n");
 }
 
 /* PNP0C60 (msgpiowin32.sys) toggles on any 1-byte write. Always read Windows's live
@@ -533,7 +676,7 @@ static VOID nanosic_sync_slate_mode(NANOSIC_EXT *ext) {
     } else if (pol == 2) {
         ext->slate.desired = 0;
     } else if (ext->slate.desired >= 0) {
-        BOOLEAN hw_want = ext->pogo_confirmed &&
+        BOOLEAN hw_want = RD(ext->pogo_confirmed) &&
                           (__atomic_load_n(&ext->tablet_mode, __ATOMIC_ACQUIRE) == 0);
         ext->slate.desired = hw_want ? 1 : 0;
     }
@@ -597,16 +740,20 @@ static VOID nanosic_update_child_state(NANOSIC_EXT *ext) {
 
     BOOLEAN tab = (__atomic_load_n(&ext->tablet_mode, __ATOMIC_ACQUIRE) != 0);
     BOOLEAN lid = (__atomic_load_n(&ext->lid_closed, __ATOMIC_ACQUIRE) != 0);
-    BOOLEAN want = ext->pogo_confirmed && !tab;
+    BOOLEAN want = RD(ext->pogo_confirmed) && !tab;
     if (want) {
         __atomic_store_n(&ext->bus_debounce_deadline, 0LL, __ATOMIC_RELEASE);
         __atomic_store_n(&ext->boot_grace_deadline, 0LL, __ATOMIC_RELEASE);
-        if (!ext->child_present || ext->child_recreate_pending)
-            nanosic_bus_set_child(ext, TRUE);
+
+        nanosic_bus_set_child(ext, TRUE);
         ext->slate.desired = 1;
         nanosic_sync_slate_mode(ext);
     } else {
-        if (!ext->child_present) {
+
+        KIRQL ck=KeAcquireSpinLockRaiseToDpc(&ext->bus_lock);
+        BOOLEAN present=ext->child_present;
+        KeReleaseSpinLock(&ext->bus_lock,ck);
+        if(!present){
             __atomic_store_n(&ext->bus_debounce_deadline, 0LL, __ATOMIC_RELEASE);
             KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->bus_lock);
             ext->child_recreate_pending = FALSE;
@@ -651,69 +798,204 @@ static void nanosic_append_str(char *dst, size_t *pos, size_t cap, const char *s
     while (*s && *pos + 1 < cap) dst[(*pos)++] = *s++;
 }
 
-static void nanosic_emit_touchpad(NANOSIC_EXT *ext, const uint8_t raw[WN8030_TOUCHPAD_REPORT]) {
-    uint8_t tp[WN8030_TOUCHPAD_REPORT];
-    wn8030_touchpad_report(raw, tp);
+static void tp_wake(PVOID ctx) {
+    NANOSIC_EXT *e = (NANOSIC_EXT *)ctx;
+    if (__atomic_load_n(&e->started, __ATOMIC_ACQUIRE) &&
+        ExAcquireRundownProtection(&e->work_rundown)) {
+        __atomic_fetch_or(&e->work_events, NANOSIC_EVENT_TOUCH, __ATOMIC_SEQ_CST);
+        KeInsertQueueDpc(&e->irq_dpc, NULL, NULL);
+        ExReleaseRundownProtection(&e->work_rundown);
+    }
+}
 
-    uint8_t mode = __atomic_load_n(&ext->input_mode, __ATOMIC_ACQUIRE);
-    __atomic_fetch_add(&ext->tp_frames, 1U, __ATOMIC_RELAXED);
+static void tp_ready(PVOID ctx) {
+    NANOSIC_EXT *e = (NANOSIC_EXT *)ctx;
+    if (__atomic_load_n(&e->tp_wait, __ATOMIC_SEQ_CST))
+        tp_wake(ctx);
+}
 
-    if (mode == PTP_INPUT_MODE_PTP) {
-        uint8_t sel = __atomic_load_n(&ext->selective_reporting, __ATOMIC_ACQUIRE);
-        NANOSIC_PTP_REPORT ptp;
-        for (size_t i = 0; i < sizeof(ptp); i++) ((uint8_t *)&ptp)[i] = 0;
-        ptp.report_id = REPORT_ID_TOUCHPAD;
-        ptp.scan_time = hid_scan_time_100us();
-        ptp.buttons = (sel & 0x02U) ? ((tp[1] & 0x01U) ? 1U : 0U) : 0U;
+static uint64_t tp_time(NANOSIC_EXT *e, LONGLONG q) {
+    uint64_t t = 0;
+    (void)nts_clock(q, e->qpc_freq, &t);
+    return t;
+}
 
-        uint8_t active_n = 0;
-        uint8_t out_n = 0;
-        if (sel & 0x01U) {
-            for (uint32_t f = 0; f < WN8030_TOUCHPAD_FINGERS && active_n < WN8030_TOUCHPAD_FINGERS; ++f) {
-                const uint8_t *p = tp + 2U + 6U * f;
-                if (!(p[0] & 0x01U))
-                    continue;
-                uint16_t x = (uint16_t)((uint16_t)p[2] | ((uint16_t)p[3] << 8));
-                uint16_t y_flip = (uint16_t)((uint16_t)p[4] | ((uint16_t)p[5] << 8));
-                if (x > WN8030_TOUCHPAD_X_MAX) x = WN8030_TOUCHPAD_X_MAX;
-                /* Restore top-left origin (0 at hinge/top, Y_MAX at user/bottom) for Windows PTP */
-                uint16_t y = (y_flip <= WN8030_TOUCHPAD_Y_MAX) ? (uint16_t)(WN8030_TOUCHPAD_Y_MAX - y_flip) : 0U;
-                ptp.fingers[out_n].flags = (uint8_t)(((p[0] & 0x04U) ? 0x01U : 0x00U) | 0x02U); /* Conf | Tip */
-                ptp.fingers[out_n].contact_id = p[1];
-                ptp.fingers[out_n].x = x;
-                ptp.fingers[out_n].y = y;
-                out_n++;
-                active_n++;
-            }
+/* Native v2.8.1 PTP conversion. Emit the hardware frame immediately, with
+ * explicit lifts based on the last frame actually accepted by HIDClass. */
+static void nanosic_emit_raw_ptp(NANOSIC_EXT *ext, const uint8_t tp[WN8030_TOUCHPAD_REPORT]) {
+    uint8_t sel = ext->tp_sel;
+    NANOSIC_PTP_REPORT ptp;
+    for (size_t i = 0; i < sizeof(ptp); i++) ((uint8_t *)&ptp)[i] = 0;
+    ptp.report_id = REPORT_ID_TOUCHPAD;
+    ptp.scan_time = hid_scan_time_100us();
+    ptp.buttons = (sel & 0x02U) ? ((tp[1] & 0x01U) ? 1U : 0U) : 0U;
+
+    uint8_t active_n = 0;
+    uint8_t out_n = 0;
+    if (sel & 0x01U) {
+        for (uint32_t f = 0; f < WN8030_TOUCHPAD_FINGERS && active_n < WN8030_TOUCHPAD_FINGERS; ++f) {
+            const uint8_t *p = tp + 2U + 6U * f;
+            if (!(p[0] & 0x01U))
+                continue;
+            uint16_t x = (uint16_t)((uint16_t)p[2] | ((uint16_t)p[3] << 8));
+            uint16_t y_flip = (uint16_t)((uint16_t)p[4] | ((uint16_t)p[5] << 8));
+            if (x > WN8030_TOUCHPAD_X_MAX) x = WN8030_TOUCHPAD_X_MAX;
+            /* Restore top-left origin (0 at hinge/top, Y_MAX at user/bottom) for Windows PTP */
+            uint16_t y = (y_flip <= WN8030_TOUCHPAD_Y_MAX) ? (uint16_t)(WN8030_TOUCHPAD_Y_MAX - y_flip) : 0U;
+            ptp.fingers[out_n].flags = (uint8_t)(((p[0] & 0x04U) ? 0x01U : 0x00U) | 0x02U); /* Conf | Tip */
+            ptp.fingers[out_n].contact_id = p[1];
+            ptp.fingers[out_n].x = x;
+            ptp.fingers[out_n].y = y;
+            out_n++;
+            active_n++;
         }
-        /* Append explicit lift-off (Confidence=1, Tip=0) for any previously active contact now gone */
-        for (uint8_t p = 0; p < ext->prev_ptp_count && out_n < WN8030_TOUCHPAD_FINGERS; ++p) {
-            uint8_t pid = ext->prev_ptp[p].contact_id;
-            BOOLEAN still_down = FALSE;
-            for (uint8_t i = 0; i < active_n; ++i) {
-                if (ptp.fingers[i].contact_id == pid) { still_down = TRUE; break; }
-            }
-            if (!still_down) {
-                ptp.fingers[out_n] = ext->prev_ptp[p];
-                ptp.fingers[out_n].flags = 0x01U; /* Confidence=1, Tip=0 = clean lift */
-                out_n++;
-            }
+    }
+    /* Append explicit lift-off (Confidence=1, Tip=0) for any previously active contact now gone */
+    for (uint8_t p = 0; p < ext->prev_ptp_count && out_n < WN8030_TOUCHPAD_FINGERS; ++p) {
+        uint8_t pid = ext->prev_ptp[p].contact_id;
+        BOOLEAN still_down = FALSE;
+        for (uint8_t i = 0; i < active_n; ++i) {
+            if (ptp.fingers[i].contact_id == pid) { still_down = TRUE; break; }
         }
+        if (!still_down) {
+            ptp.fingers[out_n] = ext->prev_ptp[p];
+            ptp.fingers[out_n].flags = 0x01U; /* Confidence=1, Tip=0 = clean lift */
+            out_n++;
+        }
+    }
 
-        if (out_n == 0 && ptp.buttons == ext->prev_ptp_buttons)
+    if (out_n == 0 && ptp.buttons == ext->prev_ptp_buttons)
+        return;
+    ptp.contact_count = out_n;
+    if (nanosic_complete_hid_report(ext, (const uint8_t *)&ptp, sizeof(ptp))) {
+        ext->prev_ptp_count = active_n;
+        for (uint8_t i = 0; i < active_n; ++i)
+            ext->prev_ptp[i] = ptp.fingers[i];
+        ext->prev_ptp_buttons = ptp.buttons;
+    }
+}
+
+static void tp_pump(NANOSIC_EXT *e) {
+    static const uint8_t up[WN8030_POINTER_REPORT] = { REPORT_ID_MOUSE };
+    while (e->mouse_up || (e->tp_smooth_active && e->smooth.used)) {
+        if (e->mouse_up) {
+            if (!nanosic_complete_hid_report(e, up, sizeof(up)))
+                return;
+            e->mouse_up = 0;
+            e->mouse_buttons = 0;
+        } else {
+            const uint8_t *p = nts_front(&e->smooth);
+            if (!nanosic_complete_hid_report(e, p, NTS_BYTES))
+                return;
+            nts_ack(&e->smooth);
+        }
+    }
+    __atomic_store_n(&e->tp_wait, 0, __ATOMIC_SEQ_CST);
+}
+
+static void tp_end(NANOSIC_EXT *e) {
+    if (e->tp_smooth_active) {
+        nts_release(&e->smooth, tp_time(e, KeQueryPerformanceCounter(NULL).QuadPart));
+    } else if (e->prev_ptp_count || e->prev_ptp_buttons) {
+        static const uint8_t empty[WN8030_TOUCHPAD_REPORT] = { REPORT_ID_TOUCHPAD };
+        nanosic_emit_raw_ptp(e, empty);
+    }
+    if (e->mouse_buttons)
+        e->mouse_up = 1;
+    memset(&e->pointer, 0, sizeof(e->pointer));
+    tp_pump(e);
+}
+
+static void tp_sync(NANOSIC_EXT *e) {
+    KIRQL k;
+    IoAcquireCancelSpinLock(&k);
+    ULONG epoch = e->binding.tp_epoch;
+    e->tp_gen = e->binding.active_hid_gen;
+    uint8_t mode = __atomic_load_n(&e->input_mode, __ATOMIC_ACQUIRE);
+    uint8_t sel = __atomic_load_n(&e->selective_reporting, __ATOMIC_ACQUIRE);
+    IoReleaseCancelSpinLock(k);
+
+    if (epoch != e->tp_seen) {
+        e->tp_seen = epoch;
+        if (e->tp_smooth_active) nts_init(&e->smooth);
+        e->prev_ptp_count = e->prev_ptp_buttons = 0;
+        WR(e->tp_wait, 0);
+        memset(&e->pointer, 0, sizeof(e->pointer));
+        e->tp_held = 0;
+        e->tp_block = 0;
+        e->mouse_up = 0;
+        e->mouse_buttons = 0;
+        e->tp_mode = mode;
+        e->tp_sel = sel;
+    }
+
+    if (mode != e->tp_mode) {
+        tp_end(e);
+        e->tp_block = e->tp_smooth_active && e->tp_held;
+        e->tp_mode = mode;
+    } else if (e->tp_smooth_active && mode == PTP_INPUT_MODE_PTP && (e->tp_sel & ~sel)) {
+        uint8_t keep=sel;
+        nts_barrier(&e->smooth, tp_time(e, KeQueryPerformanceCounter(NULL).QuadPart), keep);
+    }
+
+    e->tp_sel = sel;
+}
+
+static void nanosic_emit_touchpad(NANOSIC_EXT *e, const uint8_t raw[WN8030_TOUCHPAD_REPORT], LONGLONG sample_qpc) {
+    tp_sync(e);
+    if (e->mouse_up || (e->tp_smooth_active && e->tp_mode != PTP_INPUT_MODE_PTP)) tp_pump(e);
+    __atomic_fetch_add(&e->tp_frames, 1U, __ATOMIC_RELAXED);
+
+    e->tp_held = (uint8_t)((((raw[2] | raw[8] | raw[14]) & 1U) != 0U) || ((raw[1] & 3U) != 0U));
+    e->last_touch=e->tp_held?tp_time(e,KeQueryPerformanceCounter(NULL).QuadPart):0;
+    if (e->tp_block) {
+        if (!e->tp_held)
+            e->tp_block = 0;
+        return;
+    }
+    if (e->mouse_up)
+        return;
+
+    if (e->tp_mode == PTP_INPUT_MODE_PTP) {
+        if (!e->tp_smooth_active) {
+            uint8_t tp[WN8030_TOUCHPAD_REPORT];
+            wn8030_touchpad_report(raw, tp);
+            nanosic_emit_raw_ptp(e, tp);
             return;
-        ptp.contact_count = out_n;
-        if (nanosic_complete_hid_report(ext, (const uint8_t *)&ptp, sizeof(ptp))) {
-            ext->prev_ptp_count = active_n;
-            for (uint8_t i = 0; i < active_n; ++i)
-                ext->prev_ptp[i] = ptp.fingers[i];
-            ext->prev_ptp_buttons = ptp.buttons;
         }
-    } else {
+        wn8030_touchpad_census(&native_keyboard_census, raw);
+        /* Promote lone unconfident contact (WN8030 init quirk) without stripping multi-finger tips */
+        uint8_t cooked[WN8030_TOUCHPAD_REPORT];
+        for (unsigned i = 0; i < WN8030_TOUCHPAD_REPORT; ++i)
+            cooked[i] = raw[i];
+        if (wn8030_keep_lone_contact) {
+            unsigned touching = 0, idx = 0;
+            for (unsigned f = 0; f < WN8030_TOUCHPAD_FINGERS; ++f) {
+                if (cooked[2U + 6U * f] & 1U) {
+                    ++touching;
+                    idx = f;
+                }
+            }
+            if (touching == 1U && !(cooked[2U + 6U * idx] & 4U))
+                cooked[2U + 6U * idx] |= 4U;
+        }
+        (void)nts_push(&e->smooth, cooked, e->tp_sel, tp_time(e, sample_qpc));
+        tp_pump(e);
+    } else if (!e->tp_smooth_active || !e->smooth.used) {
+        uint8_t tp[WN8030_TOUCHPAD_REPORT];
         uint8_t ptr[WN8030_POINTER_REPORT];
-        unsigned ptr_len = wn8030_pointer_report(&ext->pointer, tp, ptr);
-        if (ptr_len > 0)
-            nanosic_complete_hid_report(ext, ptr, ptr_len);
+        wn8030_touchpad_report(raw, tp);
+        struct wn8030_pointer next = e->pointer;
+        unsigned n = wn8030_pointer_report(&next, tp, ptr);
+        if (!n || nanosic_complete_hid_report(e, ptr, n)) {
+            e->pointer = next;
+            if (n)
+                e->mouse_buttons = ptr[1];
+        } else if (!ptr[1] && e->mouse_buttons) {
+            e->mouse_up = 1;
+            memset(&e->pointer, 0, sizeof(e->pointer));
+            tp_pump(e);
+        }
     }
 }
 
@@ -725,28 +1007,9 @@ static void nanosic_release_all_inputs(NANOSIC_EXT *ext) {
     nanosic_complete_hid_report(ext, kbd_rel, sizeof(kbd_rel));
     nanosic_complete_hid_report(ext, cons_rel, sizeof(cons_rel));
 
-    uint8_t mode = __atomic_load_n(&ext->input_mode, __ATOMIC_ACQUIRE);
-    if (mode == PTP_INPUT_MODE_PTP) {
-        if (ext->prev_ptp_count > 0 || ext->prev_ptp_buttons != 0) {
-            NANOSIC_PTP_REPORT ptp;
-            for (size_t i = 0; i < sizeof(ptp); i++) ((uint8_t *)&ptp)[i] = 0;
-            ptp.report_id = REPORT_ID_TOUCHPAD;
-            ptp.scan_time = hid_scan_time_100us();
-            ptp.contact_count = ext->prev_ptp_count;
-            for (uint8_t p = 0; p < ext->prev_ptp_count && p < WN8030_TOUCHPAD_FINGERS; ++p) {
-                ptp.fingers[p] = ext->prev_ptp[p];
-                ptp.fingers[p].flags = 0x01U; /* Conf=1, Tip=0 clean lift */
-            }
-            ext->prev_ptp_count = 0;
-            ext->prev_ptp_buttons = 0;
-            nanosic_complete_hid_report(ext, (const uint8_t *)&ptp, sizeof(ptp));
-        }
-    } else {
-        uint8_t ptr[WN8030_POINTER_REPORT];
-        unsigned ptr_len = wn8030_pointer_report(&ext->pointer, tp_rel, ptr);
-        if (ptr_len > 0)
-            nanosic_complete_hid_report(ext, ptr, ptr_len);
-    }
+    tp_end(ext);
+    ext->tp_held = 0;
+    ext->tp_block = 0;
 }
 
 static void nanosic_apply_input_state(NANOSIC_EXT *ext) {
@@ -759,13 +1022,8 @@ static void nanosic_apply_input_state(NANOSIC_EXT *ext) {
         __atomic_store_n(&ext->input_enabled, enable ? 1 : 0, __ATOMIC_RELEASE);
         if (!enable)
             nanosic_release_all_inputs(ext);
-#if NANOSIC_VERBOSE_LOG
-        ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log",
-                     enable ? "Hall: unfolded/open -> input ENABLED (tp+led+bl ON)\r\n"
-                            : "Hall: folded-back/lid-closed -> input SUPPRESSED (tp+led+bl OFF)\r\n");
-#endif
     }
-
+    if(RD(ext->started)){maint(ext,CFG|NANOSIC_EVENT_BUS);return;}
     nanosic_set_touchpad(ext, enable);
     if (enable) {
         nanosic_set_indicator_led(ext, __atomic_load_n(&ext->capslock_on, __ATOMIC_RELAXED) ? WN8030_LED_CAPS_ON : WN8030_LED_CAPS_OFF);
@@ -776,8 +1034,21 @@ static void nanosic_apply_input_state(NANOSIC_EXT *ext) {
         nanosic_set_indicator_led(ext, WN8030_LED_MIC_OFF);
         nanosic_set_backlight(ext, 0U);
     }
+}
 
-    nanosic_update_child_state(ext);
+static void configure(NANOSIC_EXT *ext) {
+    BOOLEAN enable = RD(ext->input_enabled) != 0;
+    nanosic_set_touchpad(ext, enable);
+    if (enable) {
+        nanosic_set_indicator_led(ext, __atomic_load_n(&ext->capslock_on, __ATOMIC_RELAXED) ? WN8030_LED_CAPS_ON
+                                                                                            : WN8030_LED_CAPS_OFF);
+        nanosic_set_indicator_led(ext, WN8030_LED_MIC_OFF);
+        nanosic_set_backlight(ext, __atomic_load_n(&ext->backlight_level, __ATOMIC_RELAXED));
+    } else {
+        nanosic_set_indicator_led(ext, WN8030_LED_CAPS_OFF);
+        nanosic_set_indicator_led(ext, WN8030_LED_MIC_OFF);
+        nanosic_set_backlight(ext, 0U);
+    }
 }
 
 static VOID NanosicHallCallback(PVOID CallbackContext, PVOID Argument1, PVOID Argument2) {
@@ -794,7 +1065,7 @@ static VOID NanosicHallCallback(PVOID CallbackContext, PVOID Argument1, PVOID Ar
 
 static VOID nanosic_notify_kbd_plugin(NANOSIC_EXT *ext) {
     if (!ext || !ext->kbd_pub_cb) return;
-    BOOLEAN att = ext->keyboard_attached;
+    BOOLEAN att = RD(ext->keyboard_attached);
     ExNotifyCallback(ext->kbd_pub_cb, (PVOID)(uintptr_t)(att ? 1U : 0U), NULL);
 }
 
@@ -849,9 +1120,9 @@ static void nanosic_log_state(NANOSIC_EXT *ext, const char *tag) {
     nanosic_append_str(line, &pos, sizeof(line), " g56=");
     nanosic_append_u32(line, &pos, sizeof(line), ext->tlmm_va && sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_KBD_STATUS) ? 1U : 0U);
     nanosic_append_str(line, &pos, sizeof(line), " att=");
-    nanosic_append_u32(line, &pos, sizeof(line), ext->keyboard_attached ? 1U : 0U);
+    nanosic_append_u32(line, &pos, sizeof(line), RD(ext->keyboard_attached) ? 1U : 0U);
     nanosic_append_str(line, &pos, sizeof(line), " pogo=");
-    nanosic_append_u32(line, &pos, sizeof(line), ext->pogo_confirmed ? 1U : 0U);
+    nanosic_append_u32(line, &pos, sizeof(line), RD(ext->pogo_confirmed) ? 1U : 0U);
     nanosic_append_str(line, &pos, sizeof(line), " ch=");
     nanosic_append_u32(line, &pos, sizeof(line), ext->child_present ? 1U : 0U);
     nanosic_append_str(line, &pos, sizeof(line), " en=");
@@ -933,9 +1204,12 @@ static BOOLEAN nanosic_recover_mcu(NANOSIC_EXT *ext, const char *reason, BOOLEAN
     }
 
     /* Step 2: Mainline hid-nanosic-wn8030.c:1597-1603 full MCU reset + RAM firmware reload */
+    nanosic_release_all_inputs(ext);
+    ext->irq_uncertain = TRUE;
     ext->auth_uid_valid = FALSE;
     ext->auth_epoch++;
     if (!ext->auth_epoch) ext->auth_epoch = 1U;
+    __atomic_fetch_and(&ext->jobs,~CMD,__ATOMIC_SEQ_CST);
     __atomic_store_n(&ext->auth_token_ready, 0U, __ATOMIC_RELEASE);
     if (ext->tlmm_va) {
         sm8550_gpio_intr_arm(ext->tlmm_va, SHENG_GPIO_KBD_IRQ, 1, FALSE);
@@ -965,21 +1239,34 @@ static BOOLEAN nanosic_recover_mcu(NANOSIC_EXT *ext, const char *reason, BOOLEAN
     return FALSE;
 }
 
-static BOOLEAN NanosicReadFrame(NANOSIC_EXT *ext) {
+static int fast_read(NANOSIC_EXT *e, const uint8_t *reg, uint8_t *buf) {
+    GeniI2c *g = &e->bus;
+    if (g->phase != GeniIdle || (mmio_read32(e->i2c_va, GENI_STATUS) & GENI_M_CMD_ACTIVE) ||
+        geni_i2c_start_read_buffer(g, reg, 1, buf, WN8030_FRAME_BYTES))
+        return 0;
+    for (unsigned i = 0; i < 800; i++) {
+        int rc = geni_i2c_poll(g);
+        if (rc != GeniPending) return rc == GeniDone;
+        KeStallExecutionProcessor(5);
+    }
+    g->rx_buffer = NULL;
+    g->tx_buffer = NULL;
+    ++g->timeouts;
+    return 0;
+}
+static BOOLEAN NanosicReadFrame(NANOSIC_EXT *ext, LONGLONG edge_qpc) {
     static const uint8_t reg = WN8030_REG_READ;
     uint8_t buf[WN8030_FRAME_BYTES];
-    nanosic_ensure_bus_idle(ext);
-    if (geni_i2c_start_read_buffer(&ext->bus, &reg, 1, buf, sizeof(buf)) ||
-        !nanosic_wait_transfer(&ext->bus)) {
-        ext->consec_i2c_err++;
-        if (ext->i2c_err_logs < 8U) {
-            ext->i2c_err_logs++;
-            nanosic_log_state(ext, "ReadI2cErr");
-        }
-        if (ext->consec_i2c_err >= 3U) {
-            (void)nanosic_recover_mcu(ext, "ReadRecover", FALSE);
-        }
+    if (!edge_qpc)
+        ext->irq_uncertain = TRUE;
+    if(!fast_read(ext,&reg,buf)){
+        ++ext->consec_i2c_err;
+        maint(ext,FIX);
         return FALSE;
+    }
+    LONGLONG done = KeQueryPerformanceCounter(NULL).QuadPart;
+    if (edge_qpc <= 0 || edge_qpc > done || (ext->qpc_freq > 0 && (done - edge_qpc) > (ext->qpc_freq / 20))) {
+        edge_qpc = done;
     }
     ext->consec_i2c_err = 0U;
     if (buf[0] != 0x57U || buf[2] == 0)
@@ -1005,99 +1292,82 @@ static BOOLEAN NanosicReadFrame(NANOSIC_EXT *ext) {
     int kind = wn8030_parse(buf, &f);
     switch (kind) {
     case Wn8030Keyboard:
-        if (!ext->keyboard_attached) {
-            ext->keyboard_attached = TRUE;
-            nanosic_notify_kbd_plugin(ext);
+        if (!RD(ext->keyboard_attached)) {
+            WR(ext->keyboard_attached,TRUE);
+            maint(ext,PUB);
         }
-        if (!ext->pogo_confirmed) {
-            ext->pogo_confirmed = TRUE;
-            nanosic_update_child_state(ext);
+        if (!RD(ext->pogo_confirmed)) {
+            WR(ext->pogo_confirmed,TRUE);
+            maint(ext,NANOSIC_EVENT_BUS);
         }
         __atomic_fetch_add(&ext->kbd_frames, 1U, __ATOMIC_RELAXED);
         if (enabled) (void)nanosic_complete_hid_report(ext, f.report, f.length);
         break;
     case Wn8030Consumer:
-        if (!ext->keyboard_attached) {
-            ext->keyboard_attached = TRUE;
-            nanosic_notify_kbd_plugin(ext);
+        if (!RD(ext->keyboard_attached)) {
+            WR(ext->keyboard_attached,TRUE);
+            maint(ext,PUB);
         }
-        if (!ext->pogo_confirmed) {
-            ext->pogo_confirmed = TRUE;
-            nanosic_update_child_state(ext);
+        if (!RD(ext->pogo_confirmed)) {
+            WR(ext->pogo_confirmed,TRUE);
+            maint(ext,NANOSIC_EVENT_BUS);
         }
         __atomic_fetch_add(&ext->kbd_frames, 1U, __ATOMIC_RELAXED);
         if (enabled) (void)nanosic_complete_hid_report(ext, f.report, f.length);
         break;
     case Wn8030Touchpad:
-        if (!ext->keyboard_attached) {
-            ext->keyboard_attached = TRUE;
-            nanosic_notify_kbd_plugin(ext);
+        if (!RD(ext->keyboard_attached)) {
+            WR(ext->keyboard_attached,TRUE);
+            maint(ext,PUB);
         }
-        if (!ext->pogo_confirmed) {
-            ext->pogo_confirmed = TRUE;
-            nanosic_update_child_state(ext);
+        if (!RD(ext->pogo_confirmed)) {
+            WR(ext->pogo_confirmed,TRUE);
+            maint(ext,NANOSIC_EVENT_BUS);
         }
-        if (enabled) nanosic_emit_touchpad(ext, f.report);
+        if (enabled) nanosic_emit_touchpad(ext, f.report, edge_qpc);
         break;
     case Wn8030Attach:
         /* POGO keyboard attach / detach notification from WN8012 */
         if (f.attached == 1) {
-            ext->keyboard_attached = TRUE;
-            ext->pogo_confirmed = TRUE;
+            WR(ext->keyboard_attached,TRUE);
+            WR(ext->pogo_confirmed,TRUE);
             /* Match mainline hid-nanosic-wn8030.c:693: Caps LED state saved between reconnects by WN8030 */
             __atomic_store_n(&ext->capslock_on, FALSE, __ATOMIC_RELAXED);
-            nanosic_write_cmd(ext, WN8030_CMD_KEYBOARD_POWER, 1U);
+            maint(ext,NANOSIC_EVENT_SYNC);
             nanosic_apply_input_state(ext);
-            nanosic_notify_kbd_plugin(ext);
-#if NANOSIC_VERBOSE_LOG
-            ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "Attach: kbd_pwr+sync_hall_state+notify_adsp\r\n");
-#endif
+            maint(ext,PUB);
         } else if (f.attached == 0) {
-            ext->pogo_confirmed = FALSE;
-            if (ext->keyboard_attached) {
-                ext->keyboard_attached = FALSE;
+            WR(ext->pogo_confirmed,FALSE);
+            if (RD(ext->keyboard_attached)) {
+                WR(ext->keyboard_attached,FALSE);
                 ext->auth_uid_valid = FALSE;
+                __atomic_fetch_and(&ext->jobs,~CMD,__ATOMIC_SEQ_CST);
                 ext->auth_epoch++;
                 if (!ext->auth_epoch) ext->auth_epoch = 1U;
                 __atomic_store_n(&ext->auth_token_ready, 0U, __ATOMIC_RELEASE);
                 nanosic_release_all_inputs(ext);
-                nanosic_notify_kbd_plugin(ext);
-#if NANOSIC_VERBOSE_LOG
-                ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "Detach: pogo_released+notify_adsp\r\n");
-#endif
+                maint(ext,PUB);
             }
-            nanosic_update_child_state(ext);
+            maint(ext,NANOSIC_EVENT_BUS);
         }
         break;
     case Wn8030AuthRequest:
-        if (!ext->pogo_confirmed) {
-            ext->pogo_confirmed = TRUE;
-            nanosic_update_child_state(ext);
+        if (!RD(ext->pogo_confirmed)) {
+            WR(ext->pogo_confirmed,TRUE);
+            maint(ext,NANOSIC_EVENT_BUS);
         }
         __atomic_fetch_add(&ext->auth_req_count, 1U, __ATOMIC_RELAXED);
-#if NANOSIC_VERBOSE_LOG
-        if (ext->auth_log_count < 16U) {
-            ext->auth_log_count++;
-            char line[96];
-            size_t pos = 0;
-            nanosic_append_str(line, &pos, sizeof(line), "MiAuth: rx 0x24 st=");
-            nanosic_append_hex32(line, &pos, sizeof(line), f.auth_state);
-            nanosic_append_str(line, &pos, sizeof(line), "\r\n");
-            line[pos] = 0;
-            ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", line);
-        }
-#endif
         if ((f.auth_state == 0x00U || f.auth_state == 0x01U || f.auth_state == 0x64U) &&
             !__atomic_load_n(&ext->auth_busy, __ATOMIC_ACQUIRE)) {
             uint8_t out[1 + WN8030_COMMAND_BYTES];
             uint32_t n = wn8030_auth_init(out);
-            if (n) (void)nanosic_write_buffer(ext, out, n);
+            if(n){memcpy(ext->cmd,out,n);ext->cmdlen=n;maint(ext,CMD);}
         }
         break;
     case Wn8030AuthInit:
-        if (!ext->pogo_confirmed) {
-            ext->pogo_confirmed = TRUE;
-            nanosic_update_child_state(ext);
+        if (!RD(ext->pogo_confirmed)) {
+            WR(ext->pogo_confirmed,TRUE);
+            maint(ext,NANOSIC_EVENT_BUS);
         }
         if (f.auth_uid && !__atomic_load_n(&ext->auth_busy, __ATOMIC_ACQUIRE)) {
             static const uint8_t kKeyMeta[WN8030_AUTH_KEY_META_BYTES] = { 0x00, 0x00, 0x00, 0x02 };
@@ -1109,12 +1379,7 @@ static BOOLEAN NanosicReadFrame(NANOSIC_EXT *ext) {
             ext->auth_uid_valid = TRUE;
             uint8_t out[1 + WN8030_COMMAND_BYTES];
             uint32_t n = wn8030_auth_s3t1(out, kKeyMeta, kChallenge);
-            BOOLEAN ok = n && nanosic_write_buffer(ext, out, n);
-            if (!ok && ext->auth_log_count < 16U) {
-                ext->auth_log_count++;
-                ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log",
-                             "MiAuth: rx 0x31 UID -> s3t1 I2C FAIL\r\n");
-            }
+            if(n){memcpy(ext->cmd,out,n);ext->cmdlen=n;maint(ext,CMD);}
         }
         break;
     case Wn8030AuthChallenge:
@@ -1125,37 +1390,16 @@ static BOOLEAN NanosicReadFrame(NANOSIC_EXT *ext) {
             ext->auth_req_epoch = ext->auth_epoch;
             __atomic_fetch_add(&ext->auth_req_gen, 1U, __ATOMIC_RELEASE);
             KeSetEvent(&ext->auth_wake_ev, IO_NO_INCREMENT, FALSE);
-#if NANOSIC_VERBOSE_LOG
-            if (ext->auth_log_count < 16U) {
-                ext->auth_log_count++;
-                ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "MiAuth: rx 0x32 Challenge -> waking QTEE worker\r\n");
-            }
-#endif
         }
         break;
     default:
-#if NANOSIC_VERBOSE_LOG
-        if ((buf[3] == 0x22U || buf[3] == 0x23U || buf[3] == 0x24U) &&
-            buf[5] == 0x38U && buf[6] == 0x80U && buf[7] == 0x33U &&
-            ext->auth_log_count < 16U) {
-            ext->auth_log_count++;
-            char line[96];
-            size_t pos = 0;
-            nanosic_append_str(line, &pos, sizeof(line), "MiAuth: rx 0x33 reply len=");
-            nanosic_append_u32(line, &pos, sizeof(line), buf[8]);
-            nanosic_append_str(line, &pos, sizeof(line), " b9=");
-            nanosic_append_hex32(line, &pos, sizeof(line), buf[9]);
-            nanosic_append_str(line, &pos, sizeof(line), "\r\n");
-            line[pos] = 0;
-            ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", line);
-        }
-#endif
         break;
     }
     return TRUE;
 }
 
-static BOOLEAN nanosic_ensure_irq_armed(NANOSIC_EXT *ext, const char *tag) {
+
+static BOOLEAN nanosic_ensure_irq_armed(NANOSIC_EXT *ext,ULONG seq,int verified){
     if (!ext->tlmm_va) return FALSE;
     BOOLEAN changed = FALSE;
     uint32_t icfg = mmio_read32(ext->tlmm_va, TLMM_GPIO_INTR_CFG(SHENG_GPIO_KBD_IRQ));
@@ -1173,23 +1417,10 @@ static BOOLEAN nanosic_ensure_irq_armed(NANOSIC_EXT *ext, const char *tag) {
             /* GSIV 240 is shared with NovatekTouch (GPIO 25 @ 240 Hz) and Hall sensors!
              * Only treat (en=1, pend=1, act=0) as wedged when OUR OWN GPIO 62 is actually
              * latched pending before AND after 25 ms with zero keyboard ISR progress. */
-            if (!need_heal && gi.en == 1U && gi.pend == 1U && gi.act == 0U &&
-                sm8550_gpio_intr_pending(ext->tlmm_va, SHENG_GPIO_KBD_IRQ)) {
-                ULONG before_irq = __atomic_load_n(&ext->irq_count, __ATOMIC_RELAXED);
-                ws_sleep_ms(25);
-                SM8550_GIC_SPI_INFO gi2;
-                if (sm8550_gic_spi_info(ext->gicd_va, SM8550_GSIV_TLMM_SUMMARY, &gi2) &&
-                    gi2.en == 1U && gi2.pend == 1U && gi2.act == 0U &&
-                    sm8550_gpio_intr_pending(ext->tlmm_va, SHENG_GPIO_KBD_IRQ) &&
-                    __atomic_load_n(&ext->irq_count, __ATOMIC_RELAXED) == before_irq) {
-                    need_heal = TRUE;
-                }
-            }
-            if (need_heal) {
-                if (ext->unstuck_log_count < 32U) {
-                    ext->unstuck_log_count++;
-                    nanosic_log_state(ext, "Gic240PreHeal");
-                }
+
+            if(verified && gi.en && gi.pend && !gi.act &&
+               sm8550_gpio_intr_pending(ext->tlmm_va,SHENG_GPIO_KBD_IRQ)) need_heal=TRUE;
+            if(need_heal && !asleep(ext) && !RD(ext->pending_irqs) && RD(ext->irq_count)==seq){
                 uint32_t spin = 0xFFFFFFFFU, scfg = 0U;
                 uint32_t scnt = sm8550_tlmm_mask_stray_irqs(ext->tlmm_va, &spin, &scfg);
                 if (scnt > 0U && spin < 211U)
@@ -1197,229 +1428,330 @@ static BOOLEAN nanosic_ensure_irq_armed(NANOSIC_EXT *ext, const char *tag) {
                 sm8550_gpio_intr_clear(ext->tlmm_va, SHENG_GPIO_KBD_IRQ);
                 sm8550_gic_spi_heal_stuck(ext->gicd_va, SM8550_GSIV_TLMM_SUMMARY, ext->saved_gic_prio);
                 __atomic_fetch_add(&ext->gic_heal_count, 1U, __ATOMIC_RELAXED);
-                if (ext->unstuck_log_count < 32U) {
-                    ext->unstuck_log_count++;
-                    nanosic_log_state(ext, "Gic240Heal");
-                }
+
                 return TRUE;
             }
         }
     }
-    if (changed && tag && ext->unstuck_log_count < 24U) {
-        ext->unstuck_log_count++;
-        nanosic_log_state(ext, tag);
-    }
+
     return changed;
 }
 
-static VOID NanosicIrqWork(PDEVICE_OBJECT Dev, PVOID Context) {
-    (void)Dev;
-    NANOSIC_EXT *ext = (NANOSIC_EXT *)Context;
-    ULONG events = __atomic_exchange_n(&ext->work_events, 0U, __ATOMIC_SEQ_CST);
-    ULONG pending = __atomic_exchange_n(&ext->pending_irqs, 0U, __ATOMIC_SEQ_CST);
+static int busy(NANOSIC_EXT *e) {
+    uint64_t t = tp_time(e, KeQueryPerformanceCounter(NULL).QuadPart);
+    return RD(e->pending_irqs) || (e->last_touch && t - e->last_touch < 800);
+}
 
+/* Only InputThread changes the timer, and only between waits. The gate
+ * excludes maintenance recovery while releasing the old contact stream. */
+static void nanosic_switch_touch_mode(NANOSIC_EXT *e, LONGLONG *due) {
+    BOOLEAN enabled = RD(e->tp_smooth_desired);
+    if (enabled == e->tp_smooth_active) return;
+
+    if (enabled) {
+        e->timer = ExAllocateTimer(NULL, NULL, EX_TIMER_HIGH_RESOLUTION);
+        if (!e->timer) {
+            /* Keep the native PDO usable. Permit the next SET to retry. */
+            BOOLEAN requested = TRUE;
+            if (__atomic_compare_exchange_n(&e->tp_smooth_desired, &requested, FALSE, FALSE, __ATOMIC_SEQ_CST,
+                                            __ATOMIC_ACQUIRE))
+                maint(e, NANOSIC_EVENT_TP_SAVE);
+            return;
+        }
+    }
+    tp_end(e);
+    if (!enabled) {
+        (void)ExCancelTimer(e->timer, NULL);
+        (void)ExDeleteTimer(e->timer, TRUE, TRUE, NULL);
+        e->timer = NULL;
+    }
+    *due = 0;
+    e->last_touch = 0;
+    nts_init(&e->smooth);
+
+    KIRQL bus = KeAcquireSpinLockRaiseToDpc(&e->bus_lock);
+    if (e->child_pdo) get_pdo_ext(e->child_pdo)->force_recreate = TRUE;
+    KIRQL irql;
+    IoAcquireCancelSpinLock(&irql);
+    nanosic_bind_slot(&e->binding, NULL, 0, FALSE);
+    WR(e->input_mode, PTP_INPUT_MODE_MOUSE);
+    e->tp_smooth_active = enabled;
+    IoReleaseCancelSpinLock(irql);
+    KeReleaseSpinLock(&e->bus_lock, bus);
+    tp_sync(e);
+    maint(e, NANOSIC_EVENT_TP_REFRESH);
+}
+
+static void input_pass(NANOSIC_EXT *ext, LONGLONG *due) {
+    ULONG events = TAKE(ext->work_events);
+    tp_sync(ext);
+    if (events & NANOSIC_EVENT_TP_MODE) nanosic_switch_touch_mode(ext, due);
     if (events & NANOSIC_EVENT_RESUME) {
-        /* Refresh physical Hall GPIOs first in case the cover was folded/unfolded during sleep or hibernate */
         if (ext->tlmm_va) {
-            BOOLEAN hw_lid = !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_HALL_LID);
-            BOOLEAN hw_tab = !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_HALL_TABLET);
-            __atomic_store_n(&ext->lid_closed, hw_lid ? 1 : 0, __ATOMIC_RELEASE);
-            __atomic_store_n(&ext->tablet_mode, hw_tab ? 1 : 0, __ATOMIC_RELEASE);
+            WR(ext->lid_closed, !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_HALL_LID));
+            WR(ext->tablet_mode, !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_HALL_TABLET));
+            events |= NANOSIC_EVENT_HALL;
         }
-        nanosic_slate_reset_for_resume(&ext->slate);
-        (void)nanosic_vote_qup2_clocks(ext);
-        (void)nanosic_ensure_irq_armed(ext, NULL);
-        if (!nanosic_write_cmd(ext, WN8030_CMD_KEYBOARD_POWER, 1U)) {
-            (void)nanosic_recover_mcu(ext, "ResumeRecover", FALSE);
-        } else {
-            ext->consec_i2c_err = 0U;
-            nanosic_apply_input_state(ext);
-            /* Drain any pending MCU resume/attach frames so FIFO never stalls after wake */
-            for (ULONG d = 0; d < 4U; ++d) {
-                if (!NanosicReadFrame(ext)) break;
-            }
-        }
-        nanosic_update_child_state(ext);
-        nanosic_log_state(ext, "Resume");
+        nanosic_release_all_inputs(ext);
+        ext->last_touch = 0;
+        ext->irq_uncertain = TRUE;
+        maint(ext, NANOSIC_EVENT_SYNC | RESET_SLATE | CFG);
     }
-    if (events & NANOSIC_EVENT_SYNC) {
-        (void)nanosic_vote_qup2_clocks(ext);
-        (void)nanosic_ensure_irq_armed(ext, NULL);
-        if (ext->consec_i2c_err > 0U || !nanosic_write_cmd(ext, WN8030_CMD_KEYBOARD_POWER, 1U)) {
-            (void)nanosic_recover_mcu(ext, "SyncRecover", FALSE);
-        } else {
-            ext->consec_i2c_err = 0U;
-            /* If GPIO 62 is currently low or stuck latched (verify ISR did not clear it over 2ms),
-             * drain pending frames without racing against a live NanosicIsr! */
-            if (ext->tlmm_va) {
-                BOOLEAN g62_low = !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_KBD_IRQ);
-                BOOLEAN latched = sm8550_gpio_intr_pending(ext->tlmm_va, SHENG_GPIO_KBD_IRQ);
-                if (latched) {
-                    ULONG before_irq = __atomic_load_n(&ext->irq_count, __ATOMIC_RELAXED);
-                    ws_sleep_ms(2);
-                    latched = sm8550_gpio_intr_pending(ext->tlmm_va, SHENG_GPIO_KBD_IRQ) &&
-                              (__atomic_load_n(&ext->irq_count, __ATOMIC_RELAXED) == before_irq);
-                    if (latched) {
-                        (void)nanosic_ensure_irq_armed(ext, "SyncGicHeal");
-                        sm8550_gpio_intr_clear(ext->tlmm_va, SHENG_GPIO_KBD_IRQ);
-                    }
-                }
-                if (g62_low || latched) {
-                    for (ULONG d = 0; d < 4U; ++d) {
-                        if (!NanosicReadFrame(ext)) break;
-                    }
-                }
-            }
-        }
-        nanosic_update_child_state(ext);
-        nanosic_log_state(ext, "Sync");
-    }
-    if (events & NANOSIC_EVENT_HALL) {
-        nanosic_apply_input_state(ext);
-    }
-    if ((events & NANOSIC_EVENT_INPUT) || pending > 0U) {
-        /* Drain every coalesced rising-edge IRQ (capped at 16/pass; remainder stays queued) */
-        ULONG to_read = pending > 0U ? pending : 1U;
-        if (to_read > 16U) {
-            __atomic_fetch_add(&ext->pending_irqs, to_read - 16U, __ATOMIC_SEQ_CST);
-            to_read = 16U;
+    if (events & NANOSIC_EVENT_HALL) nanosic_apply_input_state(ext);
+    ULONG jobs = events & (NANOSIC_EVENT_BUS | NANOSIC_EVENT_SYNC | NANOSIC_EVENT_LED | NANOSIC_EVENT_BACKLIGHT |
+                           NANOSIC_EVENT_AUTH_TOKEN);
+    if (jobs) maint(ext, jobs);
+    ULONG pending = TAKE(ext->pending_irqs);
+    if (pending || ((events & PROBE) && RD(ext->probe_seq) == RD(ext->irq_count) && !busy(ext))) {
+        /* Drain every coalesced rising-edge IRQ (capped at 2/pass; remainder stays queued) */
+        ULONG to_read = pending;
+        if (to_read > 2U) {
+            __atomic_fetch_add(&ext->pending_irqs, to_read - 2U, __ATOMIC_SEQ_CST);
+            to_read = 2U;
         }
         for (ULONG i = 0; i < to_read; ++i) {
-            if (!NanosicReadFrame(ext))
+            ULONG seq = ext->irq_next++;
+            LONGLONG edge = __atomic_load_n(&ext->irq_qpc[seq & 63U], __ATOMIC_SEQ_CST);
+            ULONG published = __atomic_load_n(&ext->irq_count, __ATOMIC_SEQ_CST);
+            if (ext->irq_uncertain || (published - seq) > 64U) edge = 0;
+            if (!NanosicReadFrame(ext, edge)) {
+                ext->irq_uncertain = TRUE;
+                if (to_read > i + 1U) __atomic_fetch_add(&ext->pending_irqs, to_read - i - 1U, __ATOMIC_SEQ_CST);
                 break;
+            }
+        }
+        if (!pending && (events & PROBE) && RD(ext->irq_count) == RD(ext->probe_seq) && !RD(ext->pending_irqs)) {
+            (void)NanosicReadFrame(ext, 0);
         }
         /* If GPIO 62 is still held LOW by WN8030 waiting for host read, drain up to 2 extra frames */
-        if (ext->tlmm_va && !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_KBD_IRQ)) {
+        if (!(RD(ext->jobs) & FIX) && !RD(ext->pending_irqs) && ext->tlmm_va &&
+            !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_KBD_IRQ)) {
             KeStallExecutionProcessor(20);
-            for (ULONG e = 0; e < 2U && !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_KBD_IRQ); ++e) {
-                if (!NanosicReadFrame(ext))
-                    break;
+            for (ULONG e = 0;
+                 e < 1U && !RD(ext->pending_irqs) && !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_KBD_IRQ); ++e) {
+                if (!NanosicReadFrame(ext, 0)) break;
             }
         }
+        /* Restore IRQ-to-frame timestamp confidence once queue is drained and GPIO 62 is idle high */
+        if (__atomic_load_n(&ext->irq_count, __ATOMIC_SEQ_CST) == ext->irq_next && ext->tlmm_va &&
+            sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_KBD_IRQ)) {
+            ext->irq_uncertain = FALSE;
+        }
     }
-    if ((events & NANOSIC_EVENT_WATCHDOG) &&
-        !__atomic_load_n(&ext->in_s0ix, __ATOMIC_ACQUIRE)) {
-        /* 2-second zero-overhead self-heal: guard GIC240, TLMM IRQ config, stuck latched status, and stuck-low g62 */
-        (void)nanosic_ensure_irq_armed(ext, "RearmG62");
-        if (ext->tlmm_va) {
-            BOOLEAN latched = sm8550_gpio_intr_pending(ext->tlmm_va, SHENG_GPIO_KBD_IRQ);
-            BOOLEAN g62_low = !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_KBD_IRQ);
-            if (latched) {
-                ULONG before_irq = __atomic_load_n(&ext->irq_count, __ATOMIC_RELAXED);
-                ws_sleep_ms(2);
-                latched = sm8550_gpio_intr_pending(ext->tlmm_va, SHENG_GPIO_KBD_IRQ) &&
-                          (__atomic_load_n(&ext->irq_count, __ATOMIC_RELAXED) == before_irq);
+
+    if (ext->tp_smooth_active || ext->mouse_up) tp_pump(ext);
+}
+
+static void tp_update_timer(NANOSIC_EXT *e, uint64_t before, LONGLONG *deadline, LONGLONG *remainder) {
+    LONGLONG now = KeQueryPerformanceCounter(NULL).QuadPart;
+    uint64_t t = tp_time(e, now);
+    if (asleep(e) || !RD(e->input_enabled) || e->tp_mode != PTP_INPUT_MODE_PTP || e->tp_block ||
+        !nts_live(&e->smooth, t)) {
+        if (*deadline) (void)ExCancelTimer(e->timer, NULL);
+        *deadline = 0;
+        return;
+    }
+    LONGLONG due = *deadline, f = e->qpc_freq, rem = *remainder;
+    if (e->smooth.sample != before && e->smooth.nh == 1) due = 0;
+    if (!due) {
+        due = now;
+        rem = 0;
+    } else if (now >= due && !RD(e->pending_irqs)) {
+        nts_tick(&e->smooth, t);
+        tp_pump(e);
+    }
+    now = KeQueryPerformanceCounter(NULL).QuadPart;
+    if (now - due > f / 10) {
+        due = now;
+        rem = 0;
+    }
+    while (due <= now) {
+        rem += f;
+        due += rem / 288;
+        rem %= 288;
+    }
+    LONGLONG ns = (due - now) * 10000000 / f;
+    (void)ExSetTimer(e->timer, ns > 0 ? -ns : -1, 0, NULL);
+    *deadline = due;
+    *remainder = rem;
+}
+
+static VOID NTAPI InputThread(PVOID arg) {
+    NANOSIC_EXT *e = arg;
+    (void)KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+    LONGLONG due = 0, rem = 0;
+    unsigned batch = 0;
+    for (;;) {
+        PVOID wait[2] = {&e->input_ev, e->timer};
+        (void)KeWaitForMultipleObjects(due ? 2 : 1, wait, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
+        if (RD(e->stopping)) break;
+        if (!RD(e->started)) continue;
+        if (asleep(e)) {
+            if (due) (void)ExCancelTimer(e->timer, NULL);
+            due = 0;
+            if (claim(e, 1)) {
+                if (e->smooth.n || e->smooth.button || e->prev_ptp_count || e->prev_ptp_buttons ||
+                    e->mouse_buttons)
+                    tp_end(e);
+                e->last_touch = 0;
+                WR(e->gate, 0);
             }
-            if (latched || g62_low) {
+            continue;
+        }
+        if (!claim(e, 1)) continue; /* maintenance always signals on unlock */
+        if (RD(e->jobs) & FIX) {
+            WR(e->gate, 0);
+            KeSetEvent(&e->bus_ev, 0, FALSE);
+            continue;
+        }
+        uint64_t before = e->smooth.sample;
+        input_pass(e, &due);
+        if (e->tp_smooth_active) tp_update_timer(e, before, &due, &rem);
+        int idle = !busy(e);
+        WR(e->gate, 0);
+        if ((idle && RD(e->jobs)) || (RD(e->jobs) & FIX)) KeSetEvent(&e->bus_ev, 0, FALSE);
+        if (RD(e->pending_irqs) || RD(e->work_events)) {
+            if (e->tp_smooth_active && ++batch >= 4) {
+                LARGE_INTEGER d;
+                d.QuadPart = -10000;
+                KeDelayExecutionThread(KernelMode, FALSE, &d);
+                batch = 0;
+            }
+            KeSetEvent(&e->input_ev, 0, FALSE);
+        } else
+            batch = 0;
+    }
+    if (due) (void)ExCancelTimer(e->timer, NULL);
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static void probe(NANOSIC_EXT *e, ULONG seq) {
+    WR(e->probe_seq, seq);
+    ADD(e->work_events, PROBE);
+    KeSetEvent(&e->input_ev, 0, FALSE);
+}
+
+static void watchdog(NANOSIC_EXT *e) {
+    ULONG seq = RD(e->irq_count), prev = e->wd_seq;
+    e->wd_seq = seq;
+    if (!e->tlmm_va || asleep(e)) return;
+    BOOLEAN lid = !sm8550_gpio_read(e->tlmm_va, SHENG_GPIO_HALL_LID);
+    BOOLEAN tab = !sm8550_gpio_read(e->tlmm_va, SHENG_GPIO_HALL_TABLET);
+    if (lid != RD(e->lid_closed) || tab != RD(e->tablet_mode)) {
+        WR(e->lid_closed, lid);
+        WR(e->tablet_mode, tab);
+        ADD(e->work_events, NANOSIC_EVENT_HALL);
+        KeSetEvent(&e->input_ev, 0, FALSE);
+    }
+    if (prev != seq || RD(e->pending_irqs)) return;
+    int low = !sm8550_gpio_read(e->tlmm_va, SHENG_GPIO_KBD_IRQ);
+    int latched = sm8550_gpio_intr_pending(e->tlmm_va, SHENG_GPIO_KBD_IRQ);
+    SM8550_GIC_SPI_INFO gi;
+    int suspect = latched && e->gicd_va && sm8550_gic_spi_info(e->gicd_va, SM8550_GSIV_TLMM_SUMMARY, &gi) &&
+                  gi.en && gi.pend && !gi.act;
+    if (low || latched) ws_sleep_ms(25);
+    if (asleep(e) || RD(e->irq_count) != seq || RD(e->pending_irqs)) return;
+    low = low && !sm8550_gpio_read(e->tlmm_va, SHENG_GPIO_KBD_IRQ);
+    latched = latched && sm8550_gpio_intr_pending(e->tlmm_va, SHENG_GPIO_KBD_IRQ);
+    (void)nanosic_ensure_irq_armed(e, seq, suspect && latched);
+    if ((low || latched) && !asleep(e) && RD(e->irq_count) == seq && !RD(e->pending_irqs)) {
+        __atomic_fetch_add(&e->unstuck_count, 1, __ATOMIC_RELAXED);
+        probe(e, seq);
+    }
+}
+
+static void service(NANOSIC_EXT *ext, ULONG ev) {
+    const ULONG meta = PUB | NANOSIC_EVENT_BUS | RESET_SLATE | NANOSIC_EVENT_WATCHDOG | NANOSIC_EVENT_TP_REFRESH |
+                       NANOSIC_EVENT_TP_SAVE;
+    ev |= __atomic_fetch_and(&ext->jobs, ~meta, __ATOMIC_SEQ_CST) & meta;
+    if (ev & NANOSIC_EVENT_TP_REFRESH) nanosic_refresh_hid_child(ext);
+    if (ev & NANOSIC_EVENT_TP_SAVE) nanosic_save_touchpad_smooth(ext);
+    if (ev & RESET_SLATE) nanosic_slate_reset_for_resume(&ext->slate);
+    if (ev & PUB) nanosic_notify_kbd_plugin(ext);
+    if (ev & (NANOSIC_EVENT_WATCHDOG | RESET_SLATE)) watchdog(ext);
+    if (ev & (NANOSIC_EVENT_BUS | NANOSIC_EVENT_WATCHDOG | RESET_SLATE)) nanosic_update_child_state(ext);
+    if (ev & NANOSIC_EVENT_KEEPALIVE) ADD(ext->jobs, NANOSIC_EVENT_KEEPALIVE);
+    if (asleep(ext) || !(RD(ext->jobs) & ~meta) || !claim(ext, 2)) return;
+    if (!asleep(ext) && (!busy(ext) || (RD(ext->jobs) & FIX))) {
+        ULONG todo = __atomic_fetch_and(&ext->jobs, meta, __ATOMIC_SEQ_CST) & ~meta;
+        ULONG events = todo & (~todo + 1U);
+        if (todo & FIX) events = FIX;
+        ADD(ext->jobs, todo & ~events);
+        if (events == FIX) {
+            geni_i2c_recover(&ext->bus, nanosic_delay_us);
+            ext->irq_uncertain = TRUE;
+            if (ext->consec_i2c_err >= 3) {
+                nanosic_release_all_inputs(ext);
+                ext->last_touch = 0;
+                (void)nanosic_recover_mcu(ext, "ReadRecover", FALSE);
+            }
+        } else if (busy(ext) || asleep(ext))
+            ADD(ext->jobs, events);
+        else if (events == CFG)
+            configure(ext);
+        else if (events == CMD) {
+            if (!nanosic_write_buffer(ext, ext->cmd, ext->cmdlen))
+                __atomic_fetch_add(&ext->auth_err_count, 1U, __ATOMIC_RELAXED);
+        } else if (events == NANOSIC_EVENT_SYNC || events == NANOSIC_EVENT_KEEPALIVE) {
+            ULONG seq = RD(ext->irq_count);
+            if (events == NANOSIC_EVENT_SYNC || RD(ext->input_enabled)) {
                 (void)nanosic_vote_qup2_clocks(ext);
-                if (latched) {
-                    (void)nanosic_ensure_irq_armed(ext, "WdGicHeal");
-                    sm8550_gpio_intr_clear(ext->tlmm_va, SHENG_GPIO_KBD_IRQ);
+                if (!nanosic_write_cmd(ext, WN8030_CMD_KEYBOARD_POWER, 1)) {
+                    if (++ext->consec_i2c_err >= 3 || events == NANOSIC_EVENT_SYNC)
+                        (void)nanosic_recover_mcu(ext, "PowerRecover", FALSE);
+                } else {
+                    ext->consec_i2c_err = 0;
+                    if (events == NANOSIC_EVENT_KEEPALIVE)
+                        __atomic_fetch_add(&ext->keepalive_count, 1U, __ATOMIC_RELAXED);
+                    if (!sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_KBD_IRQ) ||
+                        sm8550_gpio_intr_pending(ext->tlmm_va, SHENG_GPIO_KBD_IRQ) ||
+                        (events == NANOSIC_EVENT_KEEPALIVE && seq == ext->last_ka_irq_count))
+                        probe(ext, seq);
+                    ext->last_ka_irq_count = seq;
                 }
-                ULONG drained = 0U;
-                for (ULONG d = 0; d < 4U; ++d) {
-                    if (!NanosicReadFrame(ext)) break;
-                    drained++;
-                }
-                __atomic_fetch_add(&ext->unstuck_count, 1U, __ATOMIC_RELAXED);
-                if (ext->unstuck_log_count < 24U) {
-                    ext->unstuck_log_count++;
-                    nanosic_log_state(ext, latched ? "UnstuckLatched" : "UnstuckG62Low");
-                }
-                (void)drained;
             }
-        }
-        if (ext->tlmm_va) {
-            /* Keep Hall state fresh even if a TLMM interrupt edge was missed */
-            BOOLEAN hw_lid = !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_HALL_LID);
-            BOOLEAN hw_tab = !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_HALL_TABLET);
-            BOOLEAN prev_lid = (__atomic_load_n(&ext->lid_closed, __ATOMIC_ACQUIRE) != 0);
-            BOOLEAN prev_tab = (__atomic_load_n(&ext->tablet_mode, __ATOMIC_ACQUIRE) != 0);
-            if (hw_lid != prev_lid || hw_tab != prev_tab) {
-                __atomic_store_n(&ext->lid_closed, hw_lid ? 1 : 0, __ATOMIC_RELEASE);
-                __atomic_store_n(&ext->tablet_mode, hw_tab ? 1 : 0, __ATOMIC_RELEASE);
-                nanosic_apply_input_state(ext);
-            }
-        }
-        if (ext->slate.desired < 0)
-            nanosic_update_child_state(ext);
-        else
-            nanosic_sync_slate_mode(ext);
-    }
-    if ((events & NANOSIC_EVENT_KEEPALIVE) &&
-        !__atomic_load_n(&ext->in_s0ix, __ATOMIC_ACQUIRE)) {
-        /* Mainline hid-nanosic-wn8030.c wake_worker: send kb_power=1 every 12s while cover is open,
-         * re-voting QUP2 clocks and speculatively draining 1 frame if IRQ count was idle for 12s. */
-        if (__atomic_load_n(&ext->input_enabled, __ATOMIC_ACQUIRE)) {
-            (void)nanosic_vote_qup2_clocks(ext);
-            (void)nanosic_ensure_irq_armed(ext, "KaRearmG62");
-            if (!nanosic_write_cmd(ext, WN8030_CMD_KEYBOARD_POWER, 1U)) {
-                ext->consec_i2c_err++;
-                if (ext->i2c_err_logs < 8U) {
-                    ext->i2c_err_logs++;
-                    nanosic_log_state(ext, "KaI2cErr");
-                }
-                if (ext->consec_i2c_err >= 3U) {
-                    (void)nanosic_recover_mcu(ext, "KaRecover", FALSE);
-                }
-            } else {
-                ext->consec_i2c_err = 0U;
-                ULONG cur_irq = __atomic_load_n(&ext->irq_count, __ATOMIC_RELAXED);
-                if (cur_irq == ext->last_ka_irq_count) {
-                    /* Quiet 12s window: 1 speculative read clears any stalled MCU FIFO frame even if g62==1 */
-                    if (NanosicReadFrame(ext)) {
-                        for (ULONG d = 0; d < 3U; ++d) {
-                            if (!NanosicReadFrame(ext)) break;
-                        }
-                        __atomic_fetch_add(&ext->unstuck_count, 1U, __ATOMIC_RELAXED);
-                        (void)nanosic_ensure_irq_armed(ext, NULL);
-                        if (ext->unstuck_log_count < 24U) {
-                            ext->unstuck_log_count++;
-                            nanosic_log_state(ext, "KaDrained");
-                        }
+        } else {
+            if (events & NANOSIC_EVENT_AUTH_TOKEN) {
+                ULONG ready_epoch = __atomic_exchange_n(&ext->auth_token_ready, 0U, __ATOMIC_SEQ_CST);
+                if (ready_epoch && ready_epoch == ext->auth_epoch) {
+                    uint8_t out[1 + WN8030_COMMAND_BYTES];
+                    uint32_t n = wn8030_auth_s5t1(out, ext->auth_token);
+                    BOOLEAN ok = n && nanosic_write_buffer(ext, out, n);
+                    if (!ok) {
+                        ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log",
+                                     "MiAuth: s5t1 token I2C FAIL\r\n");
+                    }
+                    if (ok) {
+                        nanosic_apply_input_state(ext);
                     }
                 }
-                ext->last_ka_irq_count = __atomic_load_n(&ext->irq_count, __ATOMIC_RELAXED);
-            }
-            ULONG ka = __atomic_fetch_add(&ext->keepalive_count, 1U, __ATOMIC_RELAXED) + 1U;
-#if NANOSIC_VERBOSE_LOG
-            if (ext->ka_log_count < 32U && (ka <= 4U || (ka % 5U) == 0U)) {
-                ext->ka_log_count++;
-                nanosic_log_state(ext, "Ka");
-            }
-#else
-            (void)ka;
-#endif
-        }
-    }
-    if (events & NANOSIC_EVENT_AUTH_TOKEN) {
-        ULONG ready_epoch = __atomic_exchange_n(&ext->auth_token_ready, 0U, __ATOMIC_SEQ_CST);
-        if (ready_epoch && ready_epoch == ext->auth_epoch) {
-            uint8_t out[1 + WN8030_COMMAND_BYTES];
-            uint32_t n = wn8030_auth_s5t1(out, ext->auth_token);
-            BOOLEAN ok = n && nanosic_write_buffer(ext, out, n);
-            if (!ok) {
-                ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log",
-                             "MiAuth: s5t1 token I2C FAIL\r\n");
-            }
-            if (ok) {
-                nanosic_apply_input_state(ext);
-            }
-        }
-    }
-    if ((events & NANOSIC_EVENT_LED) && __atomic_load_n(&ext->input_enabled, __ATOMIC_ACQUIRE))
-        nanosic_set_indicator_led(ext, __atomic_load_n(&ext->capslock_on, __ATOMIC_RELAXED) ? WN8030_LED_CAPS_ON : WN8030_LED_CAPS_OFF);
-    if ((events & NANOSIC_EVENT_BACKLIGHT) && __atomic_load_n(&ext->input_enabled, __ATOMIC_ACQUIRE))
-        nanosic_set_backlight(ext, __atomic_load_n(&ext->backlight_level, __ATOMIC_RELAXED));
-    if (events & NANOSIC_EVENT_BUS)
-        nanosic_update_child_state(ext);
 
-    __atomic_store_n(&ext->work_queued, 0, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&ext->started, __ATOMIC_ACQUIRE) &&
-        (__atomic_load_n(&ext->work_events, __ATOMIC_SEQ_CST) != 0U ||
-         __atomic_load_n(&ext->pending_irqs, __ATOMIC_SEQ_CST) != 0U))
-        KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
-    ExReleaseRundownProtection(&ext->work_rundown);
+                WR(ext->auth_busy, 0);
+            }
+            if ((events & NANOSIC_EVENT_LED) && __atomic_load_n(&ext->input_enabled, __ATOMIC_ACQUIRE))
+                nanosic_set_indicator_led(ext, __atomic_load_n(&ext->capslock_on, __ATOMIC_RELAXED)
+                                                   ? WN8030_LED_CAPS_ON
+                                                   : WN8030_LED_CAPS_OFF);
+            if ((events & NANOSIC_EVENT_BACKLIGHT) && __atomic_load_n(&ext->input_enabled, __ATOMIC_ACQUIRE))
+                nanosic_set_backlight(ext, __atomic_load_n(&ext->backlight_level, __ATOMIC_RELAXED));
+        }
+    }
+    WR(ext->gate, 0);
+    KeSetEvent(&ext->input_ev, 0, FALSE);
+}
+
+static NTSTATUS spawn(NANOSIC_EXT *e, HANDLE *h, PKSTART_ROUTINE fn) {
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    return PsCreateSystemThread(h, SYNCHRONIZE, &oa, NULL, NULL, fn, e);
+}
+
+static void join_thread(HANDLE *h) {
+    if (*h) {
+        (void)ZwWaitForSingleObject(*h, FALSE, NULL);
+        ZwClose(*h);
+        *h = NULL;
+    }
 }
 
 static VOID NTAPI NanosicAuthThread(PVOID Context) {
@@ -1448,6 +1780,7 @@ static VOID NTAPI NanosicAuthThread(PVOID Context) {
             __atomic_fetch_add(&ext->auth_ok_count, 1U, __ATOMIC_RELAXED);
             __atomic_fetch_or(&ext->work_events, NANOSIC_EVENT_AUTH_TOKEN, __ATOMIC_SEQ_CST);
             KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
+            continue;
         } else if (rc != 0) {
             __atomic_fetch_add(&ext->auth_err_count, 1U, __ATOMIC_RELAXED);
         }
@@ -1465,12 +1798,12 @@ static VOID NTAPI NanosicKeepaliveThread(PVOID Context) {
     ULONG tick = 0U;
 
     while (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) == 0) {
-        BOOLEAN in_s0ix = (__atomic_load_n(&ext->in_s0ix, __ATOMIC_ACQUIRE) != 0);
+        BOOLEAN in_s0ix=asleep(ext);
         LONGLONG bus_dl_pre = __atomic_load_n(&ext->bus_debounce_deadline, __ATOMIC_ACQUIRE);
         LONGLONG grace_dl_pre = __atomic_load_n(&ext->boot_grace_deadline, __ATOMIC_ACQUIRE);
         LARGE_INTEGER timeout;
         LARGE_INTEGER *p_timeout = &timeout;
-        if (in_s0ix && bus_dl_pre <= 0LL && grace_dl_pre <= 0LL) {
+        if(in_s0ix){
             /* True 0 Hz idle during S0ix Modern Standby until LPE exit or hotplug wakes bus_ev */
             p_timeout = NULL;
         } else {
@@ -1522,10 +1855,7 @@ static VOID NTAPI NanosicKeepaliveThread(PVOID Context) {
                     ev |= NANOSIC_EVENT_KEEPALIVE;
             }
         }
-        if (ev != 0U && __atomic_load_n(&ext->started, __ATOMIC_ACQUIRE)) {
-            __atomic_fetch_or(&ext->work_events, ev, __ATOMIC_SEQ_CST);
-            KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
-        }
+        if(RD(ext->started)&&!asleep(ext)) service(ext,ev);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -1540,23 +1870,11 @@ static NTSTATUS NanosicDisplayStateCb(const void *SettingGuid, PVOID Value, ULON
     LONG prev = __atomic_exchange_n(&ext->in_s0ix, entering, __ATOMIC_ACQ_REL);
     if (prev == entering)
         return STATUS_SUCCESS;
-    if (entering) {
-        KeSetEvent(&ext->bus_ev, IO_NO_INCREMENT, FALSE);
-#if NANOSIC_VERBOSE_LOG
-        ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "DISP: enter_standby\r\n");
-#endif
-    } else {
-        KeSetEvent(&ext->bus_ev, IO_NO_INCREMENT, FALSE);
-#if NANOSIC_VERBOSE_LOG
-        ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "DISP: exit_standby\r\n");
-#endif
-        if (__atomic_load_n(&ext->started, __ATOMIC_ACQUIRE) && ext->tlmm_va && ext->irq_obj) {
-            (void)sm8550_tlmm_mask_stray_irqs(ext->tlmm_va, NULL, NULL);
-            if ((mmio_read32(ext->tlmm_va, TLMM_GPIO_INTR_CFG(SHENG_GPIO_KBD_IRQ)) & 0xFFU) != 0x77U)
-                sm8550_gpio_intr_arm(ext->tlmm_va, SHENG_GPIO_KBD_IRQ, 1, TRUE);
-            __atomic_fetch_or(&ext->work_events, NANOSIC_EVENT_RESUME, __ATOMIC_SEQ_CST);
-            KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
-        }
+
+    if(RD(ext->started)){
+        if(!entering) ADD(ext->work_events,NANOSIC_EVENT_RESUME);
+        KeSetEvent(&ext->input_ev,0,FALSE);
+        KeSetEvent(&ext->bus_ev,0,FALSE);
     }
     return STATUS_SUCCESS;
 }
@@ -1567,10 +1885,8 @@ static VOID NanosicIrqDpc(PKDPC Dpc, PVOID DeferredContext, PVOID Arg1, PVOID Ar
     if (!__atomic_load_n(&ext->started, __ATOMIC_ACQUIRE) ||
         !ExAcquireRundownProtection(&ext->work_rundown))
         return;
-    if (__atomic_exchange_n(&ext->work_queued, 1, __ATOMIC_SEQ_CST) == 0)
-        IoQueueWorkItem(ext->work_item, NanosicIrqWork, CriticalWorkQueue, ext);
-    else
-        ExReleaseRundownProtection(&ext->work_rundown);
+    KeSetEvent(&ext->input_ev,0,FALSE);
+    ExReleaseRundownProtection(&ext->work_rundown);
 }
 
 static BOOLEAN NanosicIsr(PKINTERRUPT Interrupt, PVOID ServiceContext) {
@@ -1589,9 +1905,10 @@ static BOOLEAN NanosicIsr(PKINTERRUPT Interrupt, PVOID ServiceContext) {
         return FALSE;
     }
     sm8550_gpio_intr_clear(ext->tlmm_va, SHENG_GPIO_KBD_IRQ);
-    __atomic_fetch_add(&ext->irq_count, 1U, __ATOMIC_RELAXED);
+    ULONG seq = __atomic_fetch_add(&ext->irq_count, 1U, __ATOMIC_SEQ_CST);
+    LONGLONG irq_time = KeQueryPerformanceCounter(NULL).QuadPart;
+    __atomic_store_n(&ext->irq_qpc[seq & 63U], irq_time, __ATOMIC_SEQ_CST);
     __atomic_fetch_add(&ext->pending_irqs, 1U, __ATOMIC_SEQ_CST);
-    __atomic_fetch_or(&ext->work_events, NANOSIC_EVENT_INPUT, __ATOMIC_SEQ_CST);
     KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
     return TRUE;
 }
@@ -1600,11 +1917,24 @@ static BOOLEAN NanosicIsr(PKINTERRUPT Interrupt, PVOID ServiceContext) {
 static VOID nanosic_bridge_attach_slot(PVOID ctx, ULONG pdo_gen, HID_READ_SLOT *slot) {
     NANOSIC_EXT *ext = (NANOSIC_EXT *)ctx;
     if (!ext || !slot) return;
+    /* Lock order everywhere is bus -> cancel. A late START cannot revive a
+     * retired slot, even if another mode change has restored its scale. */
+    KIRQL bus = KeAcquireSpinLockRaiseToDpc(&ext->bus_lock);
+    NANOSIC_PDO_EXT *pdo = ext->child_pdo ? get_pdo_ext(ext->child_pdo) : NULL;
+    if (!pdo || !pdo->present || pdo_gen != pdo->pdo_gen || !RD(ext->started) ||
+        !nanosic_can_reuse(pdo->surprise_removed, pdo->force_recreate,
+                           pdo->tp_smooth_active, ext->tp_smooth_active)) {
+        KeReleaseSpinLock(&ext->bus_lock, bus);
+        return;
+    }
     KIRQL irql;
     IoAcquireCancelSpinLock(&irql);
-    ext->active_hid_slot = slot;
-    ext->active_hid_gen = pdo_gen;
+    nanosic_bind_slot(&ext->binding, slot, pdo_gen, pdo->tp_smooth_active);
+    WR(ext->input_mode, PTP_INPUT_MODE_MOUSE);
+    WR(ext->selective_reporting, 0x03U);
     IoReleaseCancelSpinLock(irql);
+    KeReleaseSpinLock(&ext->bus_lock, bus);
+    tp_wake(ext);
 }
 
 static VOID nanosic_bridge_detach_slot(PVOID ctx, ULONG pdo_gen, HID_READ_SLOT *slot) {
@@ -1612,11 +1942,10 @@ static VOID nanosic_bridge_detach_slot(PVOID ctx, ULONG pdo_gen, HID_READ_SLOT *
     if (!ext) return;
     KIRQL irql;
     IoAcquireCancelSpinLock(&irql);
-    if (ext->active_hid_slot == slot && ext->active_hid_gen == pdo_gen) {
-        ext->active_hid_slot = NULL;
-        ext->active_hid_gen = 0U;
-    }
+    if (nanosic_unbind_slot(&ext->binding, pdo_gen, slot))
+        WR(ext->input_mode, PTP_INPUT_MODE_MOUSE);
     IoReleaseCancelSpinLock(irql);
+    tp_wake(ext);
 }
 
 static NTSTATUS nanosic_bridge_set_capslock(PVOID ctx, BOOLEAN on) {
@@ -1635,13 +1964,13 @@ static NTSTATUS nanosic_bridge_set_capslock(PVOID ctx, BOOLEAN on) {
 static NTSTATUS nanosic_bridge_set_input_mode(PVOID ctx, uint8_t mode) {
     NANOSIC_EXT *ext = (NANOSIC_EXT *)ctx;
     if (!ext) return STATUS_DEVICE_NOT_READY;
+    mode = (mode == PTP_INPUT_MODE_PTP) ? PTP_INPUT_MODE_PTP : PTP_INPUT_MODE_MOUSE;
     __atomic_store_n(&ext->input_mode, mode, __ATOMIC_RELEASE);
-#if NANOSIC_VERBOSE_LOG
-    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log",
-                 mode == PTP_INPUT_MODE_PTP ? "SET_FEATURE: InputMode=3 (PTP)\r\n"
-                                            : "SET_FEATURE: InputMode=Mouse\r\n");
-#endif
-    if (mode == PTP_INPUT_MODE_PTP &&
+
+    tp_wake(ext);
+    /* HIDClass selects PTP again on a fresh child. The hardware never
+     * detached during a descriptor swap, so do not resend keyboard power. */
+    if (mode == PTP_INPUT_MODE_PTP && !TAKE(ext->skip_ptp_sync) &&
         __atomic_load_n(&ext->started, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&ext->in_s0ix, __ATOMIC_ACQUIRE) &&
         ExAcquireRundownProtection(&ext->work_rundown)) {
@@ -1661,6 +1990,7 @@ static NTSTATUS nanosic_bridge_set_selective(PVOID ctx, uint8_t flags) {
     NANOSIC_EXT *ext = (NANOSIC_EXT *)ctx;
     if (!ext) return STATUS_DEVICE_NOT_READY;
     __atomic_store_n(&ext->selective_reporting, (uint8_t)(flags & 0x03U), __ATOMIC_RELEASE);
+    tp_wake(ext);
     return STATUS_SUCCESS;
 }
 
@@ -1692,6 +2022,29 @@ static NTSTATUS nanosic_bridge_get_backlight(PVOID ctx, uint8_t *level) {
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS nanosic_bridge_set_tp_smooth(PVOID ctx, uint8_t enabled) {
+    NANOSIC_EXT *ext = ctx;
+    if (enabled > 1U) return STATUS_INVALID_PARAMETER;
+    if (!ext || !RD(ext->started) || !ExAcquireRundownProtection(&ext->work_rundown))
+        return STATUS_DEVICE_NOT_READY;
+    if (nanosic_request_smooth(&ext->tp_smooth_desired, enabled)) {
+        ADD(ext->work_events, NANOSIC_EVENT_TP_MODE);
+        KeSetEvent(&ext->input_ev, 0, FALSE);
+        ADD(ext->jobs, NANOSIC_EVENT_TP_SAVE);
+        KeSetEvent(&ext->bus_ev, 0, FALSE);
+    }
+    ExReleaseRundownProtection(&ext->work_rundown);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS nanosic_bridge_get_tp_smooth(PVOID ctx, uint8_t *enabled) {
+    NANOSIC_EXT *ext = ctx;
+    if (!enabled) return STATUS_INVALID_PARAMETER;
+    if (!ext || !RD(ext->started)) return STATUS_DEVICE_NOT_READY;
+    *enabled = RD(ext->tp_smooth_desired);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS NanosicInternalIoctl(PDEVICE_OBJECT Dev, PIRP Irp) {
     if (!is_pdo(Dev)) {
         NANOSIC_EXT *ext = get_ext(Dev);
@@ -1708,16 +2061,26 @@ static NTSTATUS NanosicInternalIoctl(PDEVICE_OBJECT Dev, PIRP Irp) {
 
     if (code == IOCTL_NANOSIC_BIND_CHILD && pext->pdo_kind == NANOSIC_PDO_KIND_HID) {
         PVOID buf = Irp->AssociatedIrp.SystemBuffer ? Irp->AssociatedIrp.SystemBuffer : Irp->UserBuffer;
+        ULONG version = nanosic_bridge_version(out_len, pext->tp_smooth_active);
+        NANOSIC_EXT *parent = pext->parent;
+        BOOLEAN present = FALSE;
+        if (parent) {
+            KIRQL bus = KeAcquireSpinLockRaiseToDpc(&parent->bus_lock);
+            present = parent->child_pdo == Dev && pext->present && !pext->force_recreate;
+            KeReleaseSpinLock(&parent->bus_lock, bus);
+        }
         if (!buf || out_len < NANOSIC_BRIDGE_V1_SIZE) {
             st = STATUS_BUFFER_TOO_SMALL;
-        } else if (!pext->present || !pext->parent ||
-                   !__atomic_load_n(&pext->parent->started, __ATOMIC_ACQUIRE)) {
+        } else if (!version || !present || !RD(parent->started)) {
             st = STATUS_DEVICE_NOT_READY;
         } else {
             NANOSIC_HID_BRIDGE *b = (NANOSIC_HID_BRIDGE *)buf;
-            BOOLEAN has_v2 = (out_len >= sizeof(*b));
+            info = version == NANOSIC_BRIDGE_VERSION_V1 ? NANOSIC_BRIDGE_V1_SIZE :
+                   version == NANOSIC_BRIDGE_VERSION_V2 ? NANOSIC_BRIDGE_V2_SIZE :
+                   version == NANOSIC_BRIDGE_VERSION_V3 ? NANOSIC_BRIDGE_V3_SIZE : sizeof(*b);
+            memset(b, 0, info);
             b->magic = NANOSIC_BRIDGE_MAGIC;
-            b->version = has_v2 ? NANOSIC_BRIDGE_VERSION : NANOSIC_BRIDGE_VERSION_V1;
+            b->version = version;
             b->parent_ctx = pext->parent;
             b->pdo_gen = pext->pdo_gen;
             b->attach_slot = nanosic_bridge_attach_slot;
@@ -1728,9 +2091,14 @@ static NTSTATUS NanosicInternalIoctl(PDEVICE_OBJECT Dev, PIRP Irp) {
             b->set_selective = nanosic_bridge_set_selective;
             b->get_selective = nanosic_bridge_get_selective;
             b->set_backlight = nanosic_bridge_set_backlight;
-            if (has_v2) b->get_backlight = nanosic_bridge_get_backlight;
+            if (version >= NANOSIC_BRIDGE_VERSION_V2) b->get_backlight = nanosic_bridge_get_backlight;
+            if (version >= NANOSIC_BRIDGE_VERSION_V3) b->read_ready = tp_ready;
+            if (version == NANOSIC_BRIDGE_VERSION) {
+                b->tp_smooth_active = pext->tp_smooth_active;
+                b->set_tp_smooth = nanosic_bridge_set_tp_smooth;
+                b->get_tp_smooth = nanosic_bridge_get_tp_smooth;
+            }
             st = STATUS_SUCCESS;
-            info = has_v2 ? sizeof(*b) : NANOSIC_BRIDGE_V1_SIZE;
         }
     }
 
@@ -1943,16 +2311,19 @@ static NTSTATUS NanosicStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, NANOSIC_EXT
     BOOLEAN pwr_ok = nanosic_write_cmd(ext, WN8030_CMD_KEYBOARD_POWER, 1U);
     ws_sleep_ms(10);
     nanosic_apply_input_state(ext);
-    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "NanosicStart v2.6.7.0: OK BusFDO+DynHidPDO+Backlight0x1F+PNP0C60SlateSelfHeal+BootGrace+KbdPluginIPC+MiAuth+safe_gic240+2s_wd\r\n");
+    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "NanosicStart v2.8.2.0: OK BusFDO+DynHidPDO+NativePTP+OptIn288Hz0x20+OffPathWd+Backlight0x1F+PNP0C60SlateSelfHeal+BootGrace+KbdPluginIPC+MiAuth+safe_gic240\r\n");
 
-    ext->keyboard_attached = pwr_ok;
-    ext->pogo_confirmed = FALSE;
+    WR(ext->keyboard_attached,pwr_ok);
+    WR(ext->pogo_confirmed,FALSE);
     nanosic_slate_init(&ext->slate);
     __atomic_store_n(&ext->bus_debounce_deadline, 0LL, __ATOMIC_RELEASE);
     {
         LARGE_INTEGER freq = {0};
         LARGE_INTEGER now = KeQueryPerformanceCounter(&freq);
         ext->qpc_freq = freq.QuadPart;
+        uint64_t clock_test = 0;
+        if (!nts_clock(now.QuadPart, ext->qpc_freq, &clock_test))
+            return STATUS_DEVICE_NOT_READY;
         LONGLONG grace = 0LL;
         if (ext->qpc_freq > 0LL) {
             grace = now.QuadPart + (ext->qpc_freq * NANOSIC_SLATE_BOOT_GRACE_MS) / 1000LL;
@@ -1960,6 +2331,16 @@ static NTSTATUS NanosicStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, NANOSIC_EXT
         }
         __atomic_store_n(&ext->boot_grace_deadline, grace, __ATOMIC_RELEASE);
     }
+    ext->prev_ptp_count = ext->prev_ptp_buttons = 0;
+    __atomic_store_n(&ext->tp_wait, 0, __ATOMIC_RELAXED);
+    ext->tp_mode = PTP_INPUT_MODE_MOUSE;
+    ext->tp_sel = 0x03U;
+    ext->tp_held = 0;
+    ext->tp_block = 0;
+    ext->mouse_up = 0;
+    ext->mouse_buttons = 0;
+    ext->irq_next = __atomic_load_n(&ext->irq_count, __ATOMIC_SEQ_CST);
+    ext->irq_uncertain = FALSE;
     ext->auth_epoch = 1U;
     ext->auth_uid_valid = FALSE;
     __atomic_store_n(&ext->auth_req_gen, 0U, __ATOMIC_RELAXED);
@@ -1971,9 +2352,28 @@ static NTSTATUS NanosicStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, NANOSIC_EXT
     __atomic_store_n(&ext->pending_irqs, 0U, __ATOMIC_RELAXED);
     ExInitializeRundownProtection(&ext->work_rundown);
     KeInitializeDpc(&ext->irq_dpc, NanosicIrqDpc, ext);
-    ext->work_item = IoAllocateWorkItem(Dev);
-    if (!ext->work_item)
-        return STATUS_INSUFFICIENT_RESOURCES;
+
+    ext->initialized = TRUE;
+    ext->jobs = ext->gate = ext->last_touch = ext->consec_i2c_err = 0;
+    ext->wd_seq = ext->irq_next;
+    KeInitializeEvent(&ext->input_ev, SynchronizationEvent, FALSE);
+    __atomic_store_n(&ext->in_d3, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&ext->in_s0ix, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&ext->stopping, 0, __ATOMIC_RELEASE);
+    KeInitializeEvent(&ext->stop_ev, NotificationEvent, FALSE);
+    KeInitializeEvent(&ext->bus_ev, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&ext->auth_wake_ev, SynchronizationEvent, FALSE);
+
+    WR(ext->skip_ptp_sync, FALSE);
+    ext->tp_smooth_active = nanosic_read_parameter(kTouchpadSmooth) == 1U;
+    if (ext->tp_smooth_active) {
+        ext->timer = ExAllocateTimer(NULL, NULL, EX_TIMER_HIGH_RESOLUTION);
+        if (!ext->timer)
+            ext->tp_smooth_active = FALSE;
+        else
+            nts_init(&ext->smooth);
+    }
+    WR(ext->tp_smooth_desired, ext->tp_smooth_active);
 
     /* Subscribe to interrupt-driven Hall state notifications from WinQcomSensors (ZERO polling) */
     {
@@ -2029,25 +2429,7 @@ static NTSTATUS NanosicStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, NANOSIC_EXT
 #else
         (void)stray_cnt; (void)stray_pin; (void)stray_cfg;
 #endif
-        __atomic_store_n(&ext->in_d3, 0, __ATOMIC_RELEASE);
-        __atomic_store_n(&ext->in_s0ix, 0, __ATOMIC_RELEASE);
-        __atomic_store_n(&ext->stopping, 0, __ATOMIC_RELEASE);
-        KeInitializeEvent(&ext->stop_ev, NotificationEvent, FALSE);
-        KeInitializeEvent(&ext->bus_ev, SynchronizationEvent, FALSE);
-        KeInitializeEvent(&ext->auth_wake_ev, SynchronizationEvent, FALSE);
-        __atomic_store_n(&ext->started, 1, __ATOMIC_RELEASE);
-        (void)PoRegisterPowerSettingCallback(Dev, kGuidConsoleDisplayState, NanosicDisplayStateCb, ext, &ext->lpe_reg);
-        sm8550_gpio_intr_arm(ext->tlmm_va, SHENG_GPIO_KBD_IRQ, 1, TRUE);
-        HANDLE th = NULL;
-        if (NT_SUCCESS(PsCreateSystemThread(&th, 0x001FFFFFUL, NULL, NULL, NULL, NanosicKeepaliveThread, ext)) && th) {
-            (void)ObReferenceObjectByHandle(th, 0x001FFFFFUL, NULL, KernelMode, &ext->keepalive_thread, NULL);
-            ZwClose(th);
-        }
-        HANDLE ath = NULL;
-        if (NT_SUCCESS(PsCreateSystemThread(&ath, 0x001FFFFFUL, NULL, NULL, NULL, NanosicAuthThread, ext)) && ath) {
-            (void)ObReferenceObjectByHandle(ath, 0x001FFFFFUL, NULL, KernelMode, &ext->auth_thread, NULL);
-            ZwClose(ath);
-        }
+
         /* Create permanent PNP0C60 child PDO for inbox msgpiowin32.sys (Laptop/Slate Indicator) */
         {
             PDEVICE_OBJECT spdo = NULL;
@@ -2077,11 +2459,19 @@ static NTSTATUS NanosicStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, NANOSIC_EXT
 #endif
             }
         }
-        /* Immediately publish initial keyboard attach state to QcomAudio */
-        nanosic_notify_kbd_plugin(ext);
-        /* Immediately drain any attach/auth frame that arrived during the 50 ms MCU boot window */
-        __atomic_fetch_or(&ext->work_events, NANOSIC_EVENT_SYNC, __ATOMIC_SEQ_CST);
-        KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
+
+        status=spawn(ext,&ext->auth_thread,NanosicAuthThread);
+        if(!NT_SUCCESS(status)) return status;
+        status=spawn(ext,&ext->keepalive_thread,NanosicKeepaliveThread);
+        if(!NT_SUCCESS(status)) return status;
+        status=spawn(ext,&ext->input_thread,InputThread);
+        if(!NT_SUCCESS(status)) return status;
+        WR(ext->started,1);
+        status=PoRegisterPowerSettingCallback(Dev,kGuidConsoleDisplayState,NanosicDisplayStateCb,ext,&ext->lpe_reg);
+        if(!NT_SUCCESS(status)) return status;
+        sm8550_gpio_intr_arm(ext->tlmm_va,SHENG_GPIO_KBD_IRQ,1,TRUE);
+        maint(ext,PUB|NANOSIC_EVENT_BUS|NANOSIC_EVENT_SYNC);
+        KeSetEvent(&ext->input_ev,0,FALSE);
     }
     return status;
 }
@@ -2100,26 +2490,26 @@ static VOID NanosicStop(NANOSIC_EXT *ext, BOOLEAN delete_child_pdo) {
         ObDereferenceObject(ext->kbd_req_cb);
         ext->kbd_req_cb = NULL;
     }
-    if (ext->kbd_pub_cb) {
-        ObDereferenceObject(ext->kbd_pub_cb);
-        ext->kbd_pub_cb = NULL;
-    }
+
     if (ext->lpe_reg) {
         PoUnregisterPowerSettingCallback(ext->lpe_reg);
         ext->lpe_reg = NULL;
     }
-    if (ext->keepalive_thread) {
-        KeSetEvent(&ext->stop_ev, 0, FALSE);
-        KeWaitForSingleObject(ext->keepalive_thread, Executive, KernelMode, FALSE, NULL);
-        ObDereferenceObject(ext->keepalive_thread);
-        ext->keepalive_thread = NULL;
+
+    if(ext->initialized){
+        KeSetEvent(&ext->stop_ev,0,FALSE);
+        KeSetEvent(&ext->input_ev,0,FALSE);
+        KeSetEvent(&ext->auth_wake_ev,0,FALSE);
+        join_thread(&ext->input_thread);
+        join_thread(&ext->keepalive_thread);
+        join_thread(&ext->auth_thread);
+        if(ext->timer){(void)ExDeleteTimer(ext->timer,TRUE,TRUE,NULL);ext->timer=NULL;}
     }
-    if (ext->auth_thread) {
-        KeSetEvent(&ext->auth_wake_ev, 0, FALSE);
-        KeWaitForSingleObject(ext->auth_thread, Executive, KernelMode, FALSE, NULL);
-        ObDereferenceObject(ext->auth_thread);
-        ext->auth_thread = NULL;
+    if (ext->kbd_pub_cb) {
+        ObDereferenceObject(ext->kbd_pub_cb);
+        ext->kbd_pub_cb = NULL;
     }
+
     if (ext->hall_cb_reg) {
         ExUnregisterCallback(ext->hall_cb_reg);
         ext->hall_cb_reg = NULL;
@@ -2134,12 +2524,12 @@ static VOID NanosicStop(NANOSIC_EXT *ext, BOOLEAN delete_child_pdo) {
         IoDisconnectInterruptEx(&connection);
         ext->irq_obj = NULL;
     }
-    if (ext->work_item) {
+    if(ext->initialized){
         ExWaitForRundownProtectionRelease(&ext->work_rundown);
+        if (RD(ext->jobs) & NANOSIC_EVENT_TP_SAVE) nanosic_save_touchpad_smooth(ext);
         KeRemoveQueueDpc(&ext->irq_dpc);
         KeFlushQueuedDpcs();
-        IoFreeWorkItem(ext->work_item);
-        ext->work_item = NULL;
+        ext->initialized=FALSE;
     }
     /* Tear down child PDOs safely */
     {
@@ -2212,15 +2602,15 @@ static NTSTATUS NanosicPdoPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
 
     case IRP_MN_REMOVE_DEVICE: {
         BOOLEAN do_delete = FALSE;
-        BOOLEAN need_recreate = FALSE;
+        BOOLEAN deleting_hid = FALSE;
         NANOSIC_EXT *parent = pext->parent;
         if (parent) {
             KIRQL irql = KeAcquireSpinLockRaiseToDpc(&parent->bus_lock);
             do_delete = (!pext->present);
             if (do_delete && parent->child_pdo == Dev) {
                 parent->child_pdo = NULL;
-                need_recreate = parent->child_recreate_pending;
-                parent->child_recreate_pending = FALSE;
+                deleting_hid = RD(parent->started) && ExAcquireRundownProtection(&parent->work_rundown);
+                parent->child_deleting = deleting_hid;
             }
             if (do_delete && parent->slate_pdo == Dev) {
                 parent->slate_pdo = NULL;
@@ -2232,9 +2622,14 @@ static NTSTATUS NanosicPdoPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
         hid_complete_irp(Irp, STATUS_SUCCESS, 0);
         if (do_delete) {
             IoDeleteDevice(Dev);
-            if (need_recreate && parent && __atomic_load_n(&parent->started, __ATOMIC_ACQUIRE)) {
-                __atomic_fetch_or(&parent->work_events, NANOSIC_EVENT_BUS, __ATOMIC_SEQ_CST);
-                KeInsertQueueDpc(&parent->irq_dpc, NULL, NULL);
+            if (deleting_hid) {
+                KIRQL irql = KeAcquireSpinLockRaiseToDpc(&parent->bus_lock);
+                parent->child_deleting = FALSE;
+                BOOLEAN pending = parent->child_recreate_pending;
+                KeReleaseSpinLock(&parent->bus_lock, irql);
+                if (pending && RD(parent->started) && RD(parent->pogo_confirmed) && !RD(parent->tablet_mode))
+                    nanosic_bus_set_child(parent, TRUE);
+                ExReleaseRundownProtection(&parent->work_rundown);
             }
         }
         return STATUS_SUCCESS;
@@ -2524,23 +2919,13 @@ static NTSTATUS NanosicPower(PDEVICE_OBJECT Dev, PIRP Irp) {
 
     NANOSIC_EXT *ext = get_ext(Dev);
     if (sl->MinorFunction == IRP_MN_SET_POWER && sl->Parameters.Power.Type == DevicePowerState) {
-        if (sl->Parameters.Power.State != PowerDeviceD0) {
-            __atomic_store_n(&ext->in_d3, 1, __ATOMIC_RELEASE);
-#if NANOSIC_VERBOSE_LOG
-            ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "Power: D3 (keepalive preserved)\r\n");
-#endif
-        } else {
-            __atomic_store_n(&ext->in_d3, 0, __ATOMIC_RELEASE);
-#if NANOSIC_VERBOSE_LOG
-            ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "Power: D0\r\n");
-#endif
-            if (__atomic_load_n(&ext->started, __ATOMIC_ACQUIRE) && ext->tlmm_va && ext->irq_obj) {
-                (void)sm8550_tlmm_mask_stray_irqs(ext->tlmm_va, NULL, NULL);
-                if ((mmio_read32(ext->tlmm_va, TLMM_GPIO_INTR_CFG(SHENG_GPIO_KBD_IRQ)) & 0xFFU) != 0x77U)
-                    sm8550_gpio_intr_arm(ext->tlmm_va, SHENG_GPIO_KBD_IRQ, 1, TRUE);
-                __atomic_fetch_or(&ext->work_events, NANOSIC_EVENT_RESUME, __ATOMIC_SEQ_CST);
-                KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
-            }
+
+        LONG off=sl->Parameters.Power.State!=PowerDeviceD0;
+        WR(ext->in_d3,off);
+        if(RD(ext->started)){
+            if(!off) ADD(ext->work_events,NANOSIC_EVENT_RESUME);
+            KeSetEvent(&ext->input_ev,0,FALSE);
+            KeSetEvent(&ext->bus_ev,0,FALSE);
         }
     }
     PoStartNextPowerIrp(Irp);

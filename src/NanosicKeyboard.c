@@ -19,6 +19,7 @@
 #endif
 #include <string.h>
 #include "NanosicBridge.h"
+#ifndef NANOSIC_BRIDGE_HOST_TEST
 #include "sm8550_mmio.h"
 #include "sm8550_tlmm.h"
 #include "sm8550_qup_clocks.h"
@@ -26,9 +27,12 @@
 #include "GeniI2c.h"
 #include "QcomRpmh.h"
 #include "TouchBoard.h"
+#endif
+
 #include "Wn8030.h"
 #include "NanosicTouchSmooth.h"
 #include "NanosicTouchMode.h"
+#ifndef NANOSIC_BRIDGE_HOST_TEST
 #include "QcomDevAuth.h"
 #include "NanosicSlatePosture.h"
 
@@ -45,6 +49,8 @@ DLLIMPORT BOOLEAN NTAPI ExDeleteTimer(PEX_TIMER,BOOLEAN,BOOLEAN,PVOID);
 DLLIMPORT PVOID NTAPI KeGetCurrentThread(VOID);
 DLLIMPORT KPRIORITY NTAPI KeSetPriorityThread(PVOID,KPRIORITY);
 DLLIMPORT NTSTATUS NTAPI ZwWaitForSingleObject(HANDLE,BOOLEAN,PLARGE_INTEGER);
+#endif
+
 #define EX_TIMER_HIGH_RESOLUTION 4U
 #define LOW_REALTIME_PRIORITY 16
 #define CFG 0x800U
@@ -84,6 +90,7 @@ DLLIMPORT NTSTATUS NTAPI ZwWaitForSingleObject(HANDLE,BOOLEAN,PLARGE_INTEGER);
 #define NANOSIC_EVENT_TOUCH     0x400U
 #define NANOSIC_DETACH_DEBOUNCE_MS 300LL
 
+#ifndef NANOSIC_BRIDGE_HOST_TEST
 /* GUID_CONSOLE_DISPLAY_STATE = {6fe69556-704a-47a0-8f24-c28d936fda47} (0=all displays off / Modern Standby, 1=on, 2=dim) */
 static const uint8_t kGuidConsoleDisplayState[16] = {
     0x56, 0x95, 0xE6, 0x6F, 0x4A, 0x70, 0xA0, 0x47,
@@ -106,6 +113,7 @@ static const uint8_t kGuidLaptopSlateInterface[16] = {
 #define NANOSIC_PDO_KIND_SLATE  2U
 
 #define REPORT_ID_VENDOR_PKT    0x22U
+#endif
 
 #pragma pack(push, 1)
 typedef struct _NANOSIC_PTP_FINGER {
@@ -213,9 +221,11 @@ typedef struct _NANOSIC_EXT {
     volatile uint8_t selective_reporting; /* bit 0 = surface, bit 1 = button */
     struct wn8030_pointer pointer;
     NtsState       smooth;
-    NANOSIC_PTP_FINGER prev_ptp[WN8030_TOUCHPAD_FINGERS];
-    uint8_t        prev_ptp_count;
-    uint8_t        prev_ptp_buttons;
+    NANOSIC_PTP_REPORT raw_sent;          /* Active tips and button accepted by HIDClass */
+    NANOSIC_PTP_REPORT raw_retry;         /* Only contacts already seen by HIDClass */
+    uint8_t        raw_up;
+    LONGLONG       tp_switch_deadline;    /* 0 idle, >0 held timeout (QPC), -1 draining */
+    BOOLEAN        tp_swapping;           /* Awaiting PTP and a read on the new PDO */
     ULONG          tp_gen;                /* Worker snapshot of active_hid_gen */
     ULONG          tp_seen;               /* Worker-owned binding generation */
     volatile LONG  tp_wait;               /* Set when HID read unavailable for TP delivery */
@@ -257,6 +267,7 @@ static void maint(NANOSIC_EXT *e, ULONG bits) {
     KeSetEvent(&e->bus_ev, 0, FALSE);
 }
 
+#ifndef NANOSIC_BRIDGE_HOST_TEST
 static int claim(NANOSIC_EXT *e, LONG who) {
     LONG z = 0;
     return __atomic_compare_exchange_n(&e->gate, &z, who, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
@@ -366,6 +377,7 @@ static void nanosic_set_backlight(NANOSIC_EXT *ext, uint8_t brightness) {
 static void nanosic_set_touchpad(NANOSIC_EXT *ext, BOOLEAN enable) {
     nanosic_write_cmd(ext, 0x21U, enable ? 1U : 0U);
 }
+#endif
 
 static ULONG nanosic_read_queue_count(NANOSIC_EXT *ext);
 
@@ -385,7 +397,7 @@ static BOOLEAN nanosic_complete_hid_report(NANOSIC_EXT *ext, const uint8_t *src,
         slot->Irps[slot->Count] = NULL;
         irp->CancelRoutine = NULL;
     }
-    if (tp && !irp && slot && (ext->tp_smooth_active || src[0] == REPORT_ID_MOUSE)) {
+    if (tp && !irp && slot) {
         __atomic_store_n(&ext->tp_wait, 1, __ATOMIC_SEQ_CST);
     }
     IoReleaseCancelSpinLock(irql);
@@ -425,6 +437,7 @@ static ULONG nanosic_read_queue_count(NANOSIC_EXT *ext) {
     return cnt;
 }
 
+#ifndef NANOSIC_BRIDGE_HOST_TEST
 static VOID nanosic_clear_active_slot(NANOSIC_EXT *ext, ULONG gen) {
     KIRQL irql;
     IoAcquireCancelSpinLock(&irql);
@@ -807,6 +820,7 @@ static void tp_wake(PVOID ctx) {
         ExReleaseRundownProtection(&e->work_rundown);
     }
 }
+#endif
 
 static void tp_ready(PVOID ctx) {
     NANOSIC_EXT *e = (NANOSIC_EXT *)ctx;
@@ -818,6 +832,27 @@ static uint64_t tp_time(NANOSIC_EXT *e, LONGLONG q) {
     uint64_t t = 0;
     (void)nts_clock(q, e->qpc_freq, &t);
     return t;
+}
+
+/* Both descriptors use the same report layout. Only movement and releases
+ * of already visible contacts are safe to retain across a read outage. */
+static BOOLEAN tp_new_press(const uint8_t *before, const uint8_t *after) {
+    if (after[22] && !before[22]) return TRUE;
+    for (unsigned i = 0; i < after[21]; ++i) {
+        const uint8_t *finger = after + 1 + 6 * i;
+        if ((finger[0] & 2U) && !nts_find(before, finger[1])) return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOLEAN tp_send_raw(NANOSIC_EXT *e, const NANOSIC_PTP_REPORT *p) {
+    if (!nanosic_complete_hid_report(e, (const uint8_t *)p, sizeof(*p))) return FALSE;
+    e->raw_sent.contact_count = 0;
+    for (uint8_t i = 0; i < p->contact_count; ++i)
+        if (p->fingers[i].flags & 2U)
+            e->raw_sent.fingers[e->raw_sent.contact_count++] = p->fingers[i];
+    e->raw_sent.buttons = p->buttons;
+    return TRUE;
 }
 
 /* Native v2.8.1 PTP conversion. Emit the hardware frame immediately, with
@@ -851,42 +886,70 @@ static void nanosic_emit_raw_ptp(NANOSIC_EXT *ext, const uint8_t tp[WN8030_TOUCH
         }
     }
     /* Append explicit lift-off (Confidence=1, Tip=0) for any previously active contact now gone */
-    for (uint8_t p = 0; p < ext->prev_ptp_count && out_n < WN8030_TOUCHPAD_FINGERS; ++p) {
-        uint8_t pid = ext->prev_ptp[p].contact_id;
+    for (uint8_t p = 0; p < ext->raw_sent.contact_count && out_n < WN8030_TOUCHPAD_FINGERS; ++p) {
+        uint8_t pid = ext->raw_sent.fingers[p].contact_id;
         BOOLEAN still_down = FALSE;
         for (uint8_t i = 0; i < active_n; ++i) {
             if (ptp.fingers[i].contact_id == pid) { still_down = TRUE; break; }
         }
         if (!still_down) {
-            ptp.fingers[out_n] = ext->prev_ptp[p];
+            ptp.fingers[out_n] = ext->raw_sent.fingers[p];
             ptp.fingers[out_n].flags = 0x01U; /* Confidence=1, Tip=0 = clean lift */
             out_n++;
         }
     }
 
-    if (out_n == 0 && ptp.buttons == ext->prev_ptp_buttons)
+    if (out_n == 0 && ptp.buttons == ext->raw_sent.buttons)
         return;
     ptp.contact_count = out_n;
-    if (nanosic_complete_hid_report(ext, (const uint8_t *)&ptp, sizeof(ptp))) {
-        ext->prev_ptp_count = active_n;
-        for (uint8_t i = 0; i < active_n; ++i)
-            ext->prev_ptp[i] = ptp.fingers[i];
-        ext->prev_ptp_buttons = ptp.buttons;
+    /* If a partial lift/button-up is outstanding, don't overwrite it with
+     * another press, even if the controller has reused the same ID. */
+    BOOLEAN retry = ext->raw_retry.report_id != 0;
+    if (!retry && tp_send_raw(ext, &ptp)) return;
+    const NANOSIC_PTP_REPORT *prev = retry ? &ext->raw_retry : &ext->raw_sent;
+    if (tp_new_press((const uint8_t *)prev, (const uint8_t *)&ptp)) {
+        ext->raw_up = ext->raw_sent.contact_count || ext->raw_sent.buttons;
+        ext->tp_block = ext->tp_held;
+    } else if (!active_n && !ptp.buttons) {
+        ext->raw_up = 1;
+    } else {
+        ext->raw_retry = ptp;
     }
+}
+
+static BOOLEAN tp_pending(const NANOSIC_EXT *e) {
+    return e->mouse_up || e->raw_up || e->raw_retry.report_id || (e->tp_smooth_active && e->smooth.used);
 }
 
 static void tp_pump(NANOSIC_EXT *e) {
     static const uint8_t up[WN8030_POINTER_REPORT] = { REPORT_ID_MOUSE };
-    while (e->mouse_up || (e->tp_smooth_active && e->smooth.used)) {
+    while (tp_pending(e)) {
         if (e->mouse_up) {
             if (!nanosic_complete_hid_report(e, up, sizeof(up)))
                 return;
             e->mouse_up = 0;
             e->mouse_buttons = 0;
+        } else if (e->raw_retry.report_id) {
+            if (!tp_send_raw(e, &e->raw_retry)) return;
+            e->raw_retry.report_id = 0;
+        } else if (e->raw_up) {
+            static const uint8_t empty[WN8030_TOUCHPAD_REPORT] = { REPORT_ID_TOUCHPAD };
+            e->raw_up = 0;
+            nanosic_emit_raw_ptp(e, empty);
+            if (e->raw_up) return;
         } else {
             const uint8_t *p = nts_front(&e->smooth);
-            if (!nanosic_complete_hid_report(e, p, NTS_BYTES))
+            if (!nanosic_complete_hid_report(e, p, NTS_BYTES)) {
+                /* A read can be cancelled after the readiness snapshot. Never
+                 * retain a new press for delayed replay as a stationary tap. */
+                const NtsState *s = &e->smooth;
+                const uint8_t *prev = s->used == 1 ? s->sent : s->fifo[(s->head + s->used - 2) % NTS_CAP].b;
+                if (tp_new_press(prev, nts_tail(s))) {
+                    nts_release(&e->smooth, s->stamp);
+                    e->tp_block = e->tp_held;
+                }
                 return;
+            }
             nts_ack(&e->smooth);
         }
     }
@@ -896,9 +959,8 @@ static void tp_pump(NANOSIC_EXT *e) {
 static void tp_end(NANOSIC_EXT *e) {
     if (e->tp_smooth_active) {
         nts_release(&e->smooth, tp_time(e, KeQueryPerformanceCounter(NULL).QuadPart));
-    } else if (e->prev_ptp_count || e->prev_ptp_buttons) {
-        static const uint8_t empty[WN8030_TOUCHPAD_REPORT] = { REPORT_ID_TOUCHPAD };
-        nanosic_emit_raw_ptp(e, empty);
+    } else if (e->raw_sent.contact_count || e->raw_sent.buttons) {
+        e->raw_up = 1;
     }
     if (e->mouse_buttons)
         e->mouse_up = 1;
@@ -906,23 +968,26 @@ static void tp_end(NANOSIC_EXT *e) {
     tp_pump(e);
 }
 
-static void tp_sync(NANOSIC_EXT *e) {
+static BOOLEAN tp_sync(NANOSIC_EXT *e) {
     KIRQL k;
     IoAcquireCancelSpinLock(&k);
     ULONG epoch = e->binding.tp_epoch;
     e->tp_gen = e->binding.active_hid_gen;
     uint8_t mode = __atomic_load_n(&e->input_mode, __ATOMIC_ACQUIRE);
     uint8_t sel = __atomic_load_n(&e->selective_reporting, __ATOMIC_ACQUIRE);
+    HID_READ_SLOT *slot = nanosic_touch_slot(&e->binding, epoch, e->tp_gen, e->tp_smooth_active);
+    BOOLEAN ready = slot && slot->Active && slot->Count;
     IoReleaseCancelSpinLock(k);
 
     if (epoch != e->tp_seen) {
         e->tp_seen = epoch;
         if (e->tp_smooth_active) nts_init(&e->smooth);
-        e->prev_ptp_count = e->prev_ptp_buttons = 0;
+        e->raw_sent.contact_count = e->raw_sent.buttons = 0;
+        e->raw_retry.report_id = e->raw_up = 0;
         WR(e->tp_wait, 0);
         memset(&e->pointer, 0, sizeof(e->pointer));
-        e->tp_held = 0;
-        e->tp_block = 0;
+        if (!e->tp_swapping) e->tp_held = 0;
+        e->tp_block = e->tp_held;
         e->mouse_up = 0;
         e->mouse_buttons = 0;
         e->tp_mode = mode;
@@ -931,7 +996,7 @@ static void tp_sync(NANOSIC_EXT *e) {
 
     if (mode != e->tp_mode) {
         tp_end(e);
-        e->tp_block = e->tp_smooth_active && e->tp_held;
+        e->tp_block = e->tp_held;
         e->tp_mode = mode;
     } else if (e->tp_smooth_active && mode == PTP_INPUT_MODE_PTP && (e->tp_sel & ~sel)) {
         uint8_t keep=sel;
@@ -939,22 +1004,26 @@ static void tp_sync(NANOSIC_EXT *e) {
     }
 
     e->tp_sel = sel;
+    /* Check the previous physical sample. A first down arriving on an
+     * already idle, ready pad belongs to the new stream. */
+    if (e->tp_swapping && mode == PTP_INPUT_MODE_PTP && ready && !e->tp_held)
+        e->tp_swapping = FALSE;
+    return ready;
 }
 
 static void nanosic_emit_touchpad(NANOSIC_EXT *e, const uint8_t raw[WN8030_TOUCHPAD_REPORT], LONGLONG sample_qpc) {
-    tp_sync(e);
-    if (e->mouse_up || (e->tp_smooth_active && e->tp_mode != PTP_INPUT_MODE_PTP)) tp_pump(e);
+    BOOLEAN ready = tp_sync(e);
+    if (tp_pending(e)) tp_pump(e);
     __atomic_fetch_add(&e->tp_frames, 1U, __ATOMIC_RELAXED);
 
+    BOOLEAN was_held = e->tp_held;
     e->tp_held = (uint8_t)((((raw[2] | raw[8] | raw[14]) & 1U) != 0U) || ((raw[1] & 3U) != 0U));
     e->last_touch=e->tp_held?tp_time(e,KeQueryPerformanceCounter(NULL).QuadPart):0;
-    if (e->tp_block) {
-        if (!e->tp_held)
-            e->tp_block = 0;
+    if (e->tp_swapping || e->tp_block || e->mouse_up || e->raw_up ||
+        (!was_held && e->tp_held && (!ready || tp_pending(e)))) {
+        e->tp_block = e->tp_held;
         return;
     }
-    if (e->mouse_up)
-        return;
 
     if (e->tp_mode == PTP_INPUT_MODE_PTP) {
         if (!e->tp_smooth_active) {
@@ -979,6 +1048,10 @@ static void nanosic_emit_touchpad(NANOSIC_EXT *e, const uint8_t raw[WN8030_TOUCH
             if (touching == 1U && !(cooked[2U + 6U * idx] & 4U))
                 cooked[2U + 6U * idx] |= 4U;
         }
+        /* A read may come back between coalesced samples, before a timer
+         * tick has had a chance to publish the movement. */
+        if (!ready) e->smooth.starved = 1;
+        if (!e->tp_held && (e->smooth.starved || e->smooth.used)) nts_finish_motion(&e->smooth);
         (void)nts_push(&e->smooth, cooked, e->tp_sel, tp_time(e, sample_qpc));
         tp_pump(e);
     } else if (!e->tp_smooth_active || !e->smooth.used) {
@@ -1012,6 +1085,7 @@ static void nanosic_release_all_inputs(NANOSIC_EXT *ext) {
     ext->tp_block = 0;
 }
 
+#ifndef NANOSIC_BRIDGE_HOST_TEST
 static void nanosic_apply_input_state(NANOSIC_EXT *ext) {
     BOOLEAN lid = (__atomic_load_n(&ext->lid_closed, __ATOMIC_ACQUIRE) != 0);
     BOOLEAN tab = (__atomic_load_n(&ext->tablet_mode, __ATOMIC_ACQUIRE) != 0);
@@ -1436,21 +1510,44 @@ static BOOLEAN nanosic_ensure_irq_armed(NANOSIC_EXT *ext,ULONG seq,int verified)
 
     return changed;
 }
+#endif
 
 static int busy(NANOSIC_EXT *e) {
     uint64_t t = tp_time(e, KeQueryPerformanceCounter(NULL).QuadPart);
     return RD(e->pending_irqs) || (e->last_touch && t - e->last_touch < 800);
 }
 
-/* Only InputThread changes the timer, and only between waits. The gate
- * excludes maintenance recovery while releasing the old contact stream. */
+/* A held pad gets 500 ms to lift. Read starvation has no timeout: the
+ * old slot must accept the final lift/button-up before we retire it. */
+static BOOLEAN tp_switch_ready(NANOSIC_EXT *e) {
+    if (RD(e->tp_smooth_desired) == e->tp_smooth_active) {
+        e->tp_switch_deadline = 0;
+        return FALSE;
+    }
+    if (RD(e->pending_irqs) || (RD(e->jobs) & FIX)) return FALSE;
+    if (!e->tp_held) {
+        e->tp_switch_deadline = 0;
+    } else if (e->tp_switch_deadline >= 0) {
+        LONGLONG now = KeQueryPerformanceCounter(NULL).QuadPart;
+        if (!e->tp_switch_deadline) e->tp_switch_deadline = now + e->qpc_freq / 2;
+        if (now < e->tp_switch_deadline) return FALSE;
+        e->tp_switch_deadline = -1;
+    }
+    if (tp_pending(e)) return FALSE;
+    tp_end(e);
+    e->tp_block = e->tp_held;
+    return !tp_pending(e) && !RD(e->pending_irqs);
+}
+
+/* Only InputThread changes the timer, and only between waits. */
 static void nanosic_switch_touch_mode(NANOSIC_EXT *e, LONGLONG *due) {
     BOOLEAN enabled = RD(e->tp_smooth_desired);
     if (enabled == e->tp_smooth_active) return;
 
+    PEX_TIMER next = NULL;
     if (enabled) {
-        e->timer = ExAllocateTimer(NULL, NULL, EX_TIMER_HIGH_RESOLUTION);
-        if (!e->timer) {
+        next = ExAllocateTimer(NULL, NULL, EX_TIMER_HIGH_RESOLUTION);
+        if (!next) {
             /* Keep the native PDO usable. Permit the next SET to retry. */
             BOOLEAN requested = TRUE;
             if (__atomic_compare_exchange_n(&e->tp_smooth_desired, &requested, FALSE, FALSE, __ATOMIC_SEQ_CST,
@@ -1459,25 +1556,32 @@ static void nanosic_switch_touch_mode(NANOSIC_EXT *e, LONGLONG *due) {
             return;
         }
     }
-    tp_end(e);
-    if (!enabled) {
-        (void)ExCancelTimer(e->timer, NULL);
-        (void)ExDeleteTimer(e->timer, TRUE, TRUE, NULL);
-        e->timer = NULL;
-    }
-    *due = 0;
-    e->last_touch = 0;
-    nts_init(&e->smooth);
-
     KIRQL bus = KeAcquireSpinLockRaiseToDpc(&e->bus_lock);
-    if (e->child_pdo) get_pdo_ext(e->child_pdo)->force_recreate = TRUE;
     KIRQL irql;
     IoAcquireCancelSpinLock(&irql);
+    /* Timer allocation and HID completion can both race another IRQ/SET. */
+    if (RD(e->pending_irqs) || RD(e->tp_smooth_desired) != enabled) {
+        IoReleaseCancelSpinLock(irql);
+        KeReleaseSpinLock(&e->bus_lock, bus);
+        if (next) (void)ExDeleteTimer(next, TRUE, TRUE, NULL);
+        return;
+    }
+    if (e->child_pdo) get_pdo_ext(e->child_pdo)->force_recreate = TRUE;
     nanosic_bind_slot(&e->binding, NULL, 0, FALSE);
     WR(e->input_mode, PTP_INPUT_MODE_MOUSE);
     e->tp_smooth_active = enabled;
     IoReleaseCancelSpinLock(irql);
     KeReleaseSpinLock(&e->bus_lock, bus);
+    if (e->timer) {
+        (void)ExCancelTimer(e->timer, NULL);
+        (void)ExDeleteTimer(e->timer, TRUE, TRUE, NULL);
+    }
+    e->timer = next;
+    *due = 0;
+    e->last_touch = 0;
+    e->tp_switch_deadline = 0;
+    e->tp_swapping = TRUE;
+    nts_init(&e->smooth);
     tp_sync(e);
     maint(e, NANOSIC_EVENT_TP_REFRESH);
 }
@@ -1485,7 +1589,6 @@ static void nanosic_switch_touch_mode(NANOSIC_EXT *e, LONGLONG *due) {
 static void input_pass(NANOSIC_EXT *ext, LONGLONG *due) {
     ULONG events = TAKE(ext->work_events);
     tp_sync(ext);
-    if (events & NANOSIC_EVENT_TP_MODE) nanosic_switch_touch_mode(ext, due);
     if (events & NANOSIC_EVENT_RESUME) {
         if (ext->tlmm_va) {
             WR(ext->lid_closed, !sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_HALL_LID));
@@ -1539,7 +1642,10 @@ static void input_pass(NANOSIC_EXT *ext, LONGLONG *due) {
         }
     }
 
-    if (ext->tp_smooth_active || ext->mouse_up) tp_pump(ext);
+    if (tp_pending(ext) || RD(ext->tp_wait)) tp_pump(ext);
+    /* Desired != active latches NANOSIC_EVENT_TP_MODE across capped IRQ
+     * batches, the held-pad timeout and read-ready wakes without polling. */
+    if (tp_switch_ready(ext)) nanosic_switch_touch_mode(ext, due);
 }
 
 static void tp_update_timer(NANOSIC_EXT *e, uint64_t before, LONGLONG *deadline, LONGLONG *remainder) {
@@ -1576,6 +1682,7 @@ static void tp_update_timer(NANOSIC_EXT *e, uint64_t before, LONGLONG *deadline,
     *remainder = rem;
 }
 
+#ifndef NANOSIC_BRIDGE_HOST_TEST
 static VOID NTAPI InputThread(PVOID arg) {
     NANOSIC_EXT *e = arg;
     (void)KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
@@ -1583,14 +1690,21 @@ static VOID NTAPI InputThread(PVOID arg) {
     unsigned batch = 0;
     for (;;) {
         PVOID wait[2] = {&e->input_ev, e->timer};
-        (void)KeWaitForMultipleObjects(due ? 2 : 1, wait, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
+        LARGE_INTEGER timeout;
+        PLARGE_INTEGER limit = NULL;
+        if (e->tp_switch_deadline > 0 && !asleep(e)) {
+            LONGLONG left = e->tp_switch_deadline - KeQueryPerformanceCounter(NULL).QuadPart;
+            timeout.QuadPart = left > 0 ? -(left * 10000000 / e->qpc_freq) : -1;
+            limit = &timeout;
+        }
+        (void)KeWaitForMultipleObjects(due ? 2 : 1, wait, WaitAny, Executive, KernelMode, FALSE, limit, NULL);
         if (RD(e->stopping)) break;
         if (!RD(e->started)) continue;
         if (asleep(e)) {
             if (due) (void)ExCancelTimer(e->timer, NULL);
             due = 0;
             if (claim(e, 1)) {
-                if (e->smooth.n || e->smooth.button || e->prev_ptp_count || e->prev_ptp_buttons ||
+                if (e->smooth.n || e->smooth.button || e->raw_sent.contact_count || e->raw_sent.buttons ||
                     e->mouse_buttons)
                     tp_end(e);
                 e->last_touch = 0;
@@ -2311,7 +2425,7 @@ static NTSTATUS NanosicStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, NANOSIC_EXT
     BOOLEAN pwr_ok = nanosic_write_cmd(ext, WN8030_CMD_KEYBOARD_POWER, 1U);
     ws_sleep_ms(10);
     nanosic_apply_input_state(ext);
-    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "NanosicStart v2.8.2.0: OK BusFDO+DynHidPDO+NativePTP+OptIn288Hz0x20+OffPathWd+Backlight0x1F+PNP0C60SlateSelfHeal+BootGrace+KbdPluginIPC+MiAuth+safe_gic240\r\n");
+    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_kbd.log", "NanosicStart v2.8.3.0: OK BusFDO+DynHidPDO+NativePTP+OptIn288Hz0x20+OffPathWd+Backlight0x1F+PNP0C60SlateSelfHeal+BootGrace+KbdPluginIPC+MiAuth+safe_gic240\r\n");
 
     WR(ext->keyboard_attached,pwr_ok);
     WR(ext->pogo_confirmed,FALSE);
@@ -2331,7 +2445,10 @@ static NTSTATUS NanosicStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, NANOSIC_EXT
         }
         __atomic_store_n(&ext->boot_grace_deadline, grace, __ATOMIC_RELEASE);
     }
-    ext->prev_ptp_count = ext->prev_ptp_buttons = 0;
+    ext->raw_sent.contact_count = ext->raw_sent.buttons = 0;
+    ext->raw_retry.report_id = ext->raw_up = 0;
+    ext->tp_switch_deadline = 0;
+    ext->tp_swapping = FALSE;
     __atomic_store_n(&ext->tp_wait, 0, __ATOMIC_RELAXED);
     ext->tp_mode = PTP_INPUT_MODE_MOUSE;
     ext->tp_sel = 0x03U;
@@ -2970,6 +3087,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     DriverObject->MajorFunction[IRP_MJ_PNP] = NanosicPnp;
     return STATUS_SUCCESS;
 }
+#endif
 
 #if defined(__clang__) && defined(__aarch64__) && defined(_MSC_VER)
 #pragma clang attribute pop

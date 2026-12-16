@@ -20,7 +20,7 @@ typedef struct {
     NtsKnot h[6];
     int32_t v[2];
     int8_t dir[6];
-    uint8_t model[23],sent[23],head,used,n,button,quarantine,nh,trust,timed;
+    uint8_t model[23],sent[23],head,used,n,button,quarantine,nh,trust,timed,starved;
     uint64_t stamp,sample;
     uint32_t malformed,deferred,overflow,ties,lag,predict,flat,blend;
 } NtsState;
@@ -49,6 +49,7 @@ static inline const uint8_t *nts_front(const NtsState *s){
 static inline void nts_ack(NtsState *s){
     if(!s->used) return;
     for(int i=0;i<23;i++) s->sent[i]=nts_front(s)[i];
+    s->starved=0;
     s->head=(s->head+1)&15; --s->used;
 }
 static inline const uint8_t *nts_tail(const NtsState *s){
@@ -83,7 +84,7 @@ static inline void nts_seed(NtsTrack *r,const uint8_t *p){
 }
 static inline void nts_barrier(NtsState *s,uint64_t t,uint8_t keep){
     uint8_t b[23]={0x19};
-    s->head=s->used=s->nh=s->n=s->trust=s->quarantine=0;
+    s->head=s->used=s->nh=s->n=s->trust=s->quarantine=s->starved=0;
     s->sample=t;
     for(int i=0;i<s->sent[21];i++){
         const uint8_t *p=s->sent+1+6*i;
@@ -220,6 +221,14 @@ static inline int nts_tick(NtsState *s,uint64_t now){
         }
     }
     return changed?nts_queue(s,b,0,now):0;
+}
+/* Before a lift under read starvation, keep one motion sample for a
+ * delivered contact. Otherwise nts_feed drops the tail and rebases the
+ * lift to the original down, turning a swipe into a stationary tap. */
+static inline void nts_finish_motion(NtsState *s){
+    if(!s->n || !s->nh || s->quarantine) return;
+    if(s->nh>1 && !s->used) (void)nts_tick(s,s->sample+s->lag);
+    if(s->used) s->fifo[(s->head+s->used-1)&15].edge=1;
 }
 static inline int nts_gain(int v){
     if(v<=2000) return 0;

@@ -21,12 +21,16 @@ typedef intptr_t LONG_PTR;
 typedef void     VOID;
 typedef void    *PVOID;
 typedef void    *PDEVICE_OBJECT;
-typedef void    *PIRP;
+typedef struct mock_irp *PIRP;
 typedef void    *PKEVENT;
 typedef void    *PIO_STATUS_BLOCK;
 typedef int64_t *PLARGE_INTEGER;
 typedef uint16_t *PWCHAR;
-typedef struct _HID_READ_SLOT { int dummy; } HID_READ_SLOT;
+typedef struct _HID_READ_SLOT {
+    PIRP Irps[4];
+    ULONG Count;
+    BOOLEAN Active;
+} HID_READ_SLOT;
 
 #include "../src/NanosicBridge.h"
 
@@ -43,6 +47,7 @@ typedef struct _HID_READ_SLOT { int dummy; } HID_READ_SLOT;
 #include "../src/NanosicKeyboardHid.c"
 #include "../src/NanosicTouchMode.h"
 #include "../src/NanosicTouchSmooth.h"
+#include "nanosic_input_host.h"
 
 typedef struct {
     BOOLEAN desired;
@@ -310,7 +315,7 @@ static void test_descriptors(void) {
 
 static void test_switch_invariants(void) {
     NANOSIC_HID_BINDING binding = {0};
-    HID_READ_SLOT slots[2] = {{0}, {0}};
+    HID_READ_SLOT slots[2] = {0};
     assert(!nanosic_touch_slot(&binding, 0, 0, 0));
     for (ULONG gen = 1; gen <= 10000; ++gen) {
         BOOLEAN mode = (gen - 1) & 1U;
@@ -340,12 +345,236 @@ static void test_switch_invariants(void) {
     puts("[PASS] test_switch_invariants");
 }
 
+static void assert_tip(unsigned i, unsigned x, uint8_t tip, uint8_t button) {
+    assert(i < completed);
+    const uint8_t *p = reports[i];
+    assert(p[0] == REPORT_ID_TOUCHPAD && p[21] == 1 && p[22] == button);
+    assert(p[1] == (1 | (tip << 1)) && p[2] == 1 && nts_le(p + 3) == x);
+}
+
+static void test_on_case_zero(void) {
+    start_worker(FALSE);
+    request_swap();
+    replace_child();
+    select_mode(PTP_INPUT_MODE_PTP);
+    /* No HID reads. The old FIFO replayed down and up at X=800. */
+    for (unsigned x = 100; x <= 500; x += 100) {
+        frame(x, 0);
+        assert(!worker.smooth.used && !worker.smooth.n && !due);
+    }
+    frame(0, 0);
+    assert(!worker.smooth.used && !worker.tp_held);
+    queue_reads(4);
+    pass();
+    assert(!completed && reads.Count == 4);
+    frame(100, 0);
+    assert_tip(0, 800, 1, 0);
+    frame(200, 0);
+    unsigned moved = nts_le(reports[1] + 3);
+    assert(moved > 800 && moved <= 1600);
+    assert_tip(1, moved, 1, 0);
+    frame(0, 0);
+    assert_tip(2, moved, 0, 0);
+    assert(completed == 3 && !tp_pending(&worker));
+    puts("[PASS] test_on_case_zero");
+}
+
+static void test_switch_held(void) {
+    for (BOOLEAN smooth = 0; smooth <= 1; ++smooth) {
+        start_worker(smooth);
+        queue_reads(1);
+        /* SET and three pending IRQs. The down is in the second batch. */
+        queue_frame(0, 0);
+        queue_frame(0, 0);
+        queue_frame(100, 1);
+        request_swap();
+        assert(worker.pending_irqs == 1 && !child.force_recreate && !completed);
+        pass();
+        assert_tip(0, smooth ? 800 : 100, 1, 1);
+        assert(!child.force_recreate && worker.tp_held);
+        mock_qpc += 4999;
+        pass();
+        assert(!child.force_recreate && !tp_pending(&worker));
+        ++mock_qpc;
+        pass();
+        assert(worker.tp_wait && tp_pending(&worker) && !child.force_recreate);
+        assert(worker.binding.active_hid_gen == 1 && completed == 1);
+        queue_reads(1);
+        assert(worker.work_events & NANOSIC_EVENT_TOUCH);
+        pass();
+        assert_tip(1, smooth ? 800 : 100, 0, 0);
+        assert(worker.tp_held && worker.tp_block);
+        replace_child();
+        queue_reads(4);
+        select_mode(PTP_INPUT_MODE_PTP);
+        frame(250, 1);
+        frame(0, 1); /* Physical button outlasts the finger. */
+        frame(0, 0);
+        assert(completed == 2 && !worker.tp_held && !worker.smooth.used);
+        frame(300, 0);
+        assert_tip(2, smooth ? 300 : 2400, 1, 0);
+
+        /* An ordinary lift before timeout must also survive a missing read. */
+        start_worker(smooth);
+        queue_reads(1);
+        frame(200, 1);
+        request_swap();
+        frame(0, 0);
+        assert(!child.force_recreate && !worker.tp_held && worker.tp_wait);
+        queue_reads(1);
+        pass();
+        assert_tip(1, smooth ? 1600 : 200, 0, 0);
+        replace_child();
+        queue_reads(1);
+        select_mode(PTP_INPUT_MODE_PTP);
+        frame(300, 0);
+        assert_tip(2, smooth ? 300 : 2400, 1, 0);
+    }
+    puts("[PASS] test_switch_held");
+}
+
+static void test_transitional_mouse(void) {
+    for (BOOLEAN smooth = 0; smooth <= 1; ++smooth) {
+        start_worker(smooth);
+        request_swap();
+        frame(100, 1); /* Between PDOs */
+        replace_child();
+        assert(worker.tp_held);
+        queue_reads(4);
+        frame(0, 0);
+        frame(200, 1); /* Fresh mouse-mode click before SET_FEATURE */
+        frame(300, 1);
+        select_mode(PTP_INPUT_MODE_PTP);
+        frame(400, 0);
+        frame(0, 0);
+        assert(!completed && reads.Count == 4);
+        frame(100, 0);
+        assert_tip(0, smooth ? 100 : 800, 1, 0);
+
+        /* Ordinary mouse/PTP renegotiation on a stable binding. */
+        select_mode(PTP_INPUT_MODE_MOUSE);
+        assert_tip(1, smooth ? 100 : 800, 0, 0);
+        frame(200, 1);
+        frame(0, 0);
+        assert(completed == 2);
+        frame(200, 1);
+        assert(reports[2][0] == REPORT_ID_MOUSE && reports[2][1] == 1);
+        select_mode(PTP_INPUT_MODE_PTP);
+        assert(reports[3][0] == REPORT_ID_MOUSE && !reports[3][1]);
+        queue_reads(1);
+        frame(250, 1);
+        frame(0, 0);
+        assert(completed == 4);
+        frame(300, 0);
+        assert_tip(4, smooth ? 300 : 2400, 1, 0);
+    }
+    puts("[PASS] test_transitional_mouse");
+}
+
+static void test_read_starvation(void) {
+    for (BOOLEAN smooth = 0; smooth <= 1; ++smooth) {
+        start_worker(smooth);
+        queue_reads(1);
+        cancel_read = TRUE; /* Cancel after tp_sync, before completion. */
+        uint8_t raw[21] = {0x19, 0, 7, 1, 100, 0, 200, 0};
+        raw[20] = 1;
+        nanosic_emit_touchpad(&worker, raw, mock_qpc);
+        assert(!tp_pending(&worker) && worker.tp_block);
+        queue_reads(1);
+        frame(300, 0);
+        frame(0, 0);
+        assert(!completed);
+        frame(100, 0);
+        unsigned down = smooth ? 800 : 100;
+        assert_tip(0, down, 1, 0);
+        frame(300, 0); /* Down delivered, movement and lift starved */
+        frame(0, 0);
+        assert(completed == 1 && tp_pending(&worker));
+        request_swap();
+        assert(!child.force_recreate);
+        queue_reads(1);
+        pass();
+        unsigned moved = nts_le(reports[1] + 3);
+        assert(moved > down && !child.force_recreate);
+        assert_tip(1, moved, 1, 0);
+        queue_reads(1);
+        pass();
+        assert_tip(2, moved, 0, 0);
+        replace_child();
+    }
+    /* A read can arrive between the motion IRQ and the lift, before the
+     * first resampler tick. There must still be motion ahead of the lift. */
+    start_worker(TRUE);
+    queue_reads(1);
+    frame(100, 0);
+    queue_frame(300, 0);
+    input_pass(&worker, &due);
+    queue_reads(2);
+    frame(0, 0);
+    assert(completed == 3 && nts_le(reports[1] + 3) > 800);
+    assert_tip(1, nts_le(reports[1] + 3), 1, 0);
+    assert_tip(2, nts_le(reports[1] + 3), 0, 0);
+    puts("[PASS] test_read_starvation");
+}
+
+static void test_read_returns_while_held(void) {
+    for (BOOLEAN smooth = 0; smooth <= 1; ++smooth) {
+        start_worker(smooth);
+        request_swap();
+        replace_child();
+        select_mode(PTP_INPUT_MODE_PTP);
+        frame(100, 0);
+        queue_reads(2);
+        frame(200, 1);
+        frame(300, 0);
+        frame(0, 0);
+        assert(!completed && !tp_pending(&worker));
+        frame(400, 0);
+        assert_tip(0, smooth ? 400 : 3200, 1, 0);
+    }
+    puts("[PASS] test_read_returns_while_held");
+}
+
+static void test_button_up_retry(void) {
+    for (BOOLEAN smooth = 0; smooth <= 1; ++smooth) {
+        for (unsigned mouse = 0; mouse <= 1; ++mouse) {
+            start_worker(smooth);
+            if (mouse) select_mode(PTP_INPUT_MODE_MOUSE);
+            queue_reads(1);
+            frame(0, 1);
+            unsigned button = mouse ? 1 : 22;
+            unsigned id = mouse ? REPORT_ID_MOUSE : REPORT_ID_TOUCHPAD;
+            assert(completed == 1 && reports[0][0] == id && reports[0][button] == 1);
+            request_swap();
+            mock_qpc += 5000;
+            pass();
+            assert(worker.tp_held && worker.tp_wait && !child.force_recreate);
+            queue_reads(1);
+            pass();
+            assert(completed == 2 && reports[1][0] == id && !reports[1][button]);
+            replace_child();
+            queue_reads(1);
+            select_mode(PTP_INPUT_MODE_PTP);
+            frame(0, 1);
+            frame(0, 0);
+            assert(completed == 2);
+        }
+    }
+    puts("[PASS] test_button_up_retry");
+}
+
 int main(void) {
     test_bridge_abi();
     test_backlight_feature_roundtrip_and_bounds();
     test_smooth_feature();
     test_descriptors();
     test_switch_invariants();
-    puts("ALL 5 backlight_hid HOST SUITES PASSED!");
+    test_on_case_zero();
+    test_switch_held();
+    test_transitional_mouse();
+    test_read_starvation();
+    test_read_returns_while_held();
+    test_button_up_retry();
+    puts("ALL 11 backlight_hid HOST SUITES PASSED!");
     return 0;
 }

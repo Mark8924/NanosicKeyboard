@@ -307,7 +307,7 @@ unsigned wn8030_pointer_report(struct wn8030_pointer *state, const uint8_t touch
     return WN8030_POINTER_REPORT;
 }
 
+
 #if defined(__clang__) && defined(__aarch64__) && defined(_MSC_VER)
 #pragma clang attribute pop
 #endif
-

@@ -141,8 +141,7 @@ DLLIMPORT NTSTATUS NTAPI KeWaitForMultipleObjects(
 #define IOCTL_NANOSIC_BIND_CHILD         0x00222000U
 #define NANOSIC_BRIDGE_MAGIC             0x4E534252U /* 'NSBR' */
 #define NANOSIC_BRIDGE_VERSION_V1        1U
-#define NANOSIC_BRIDGE_VERSION_V2        2U
-#define NANOSIC_BRIDGE_VERSION           3U
+#define NANOSIC_BRIDGE_VERSION           2U
 
 #define NANOSIC_VENDOR_ID                0x15D9U
 #define NANOSIC_PRODUCT_ID               0x00A3U
@@ -173,8 +172,6 @@ typedef struct _NANOSIC_HID_BRIDGE {
     uint8_t  (*get_selective)(PVOID ctx);
     NTSTATUS (*set_backlight)(PVOID ctx, uint8_t level);
     NTSTATUS (*get_backlight)(PVOID ctx, uint8_t *level);
-    VOID    (*read_ready)(PVOID ctx);
 } NANOSIC_HID_BRIDGE, *PNANOSIC_HID_BRIDGE;
 
 #define NANOSIC_BRIDGE_V1_SIZE           offsetof(NANOSIC_HID_BRIDGE, get_backlight)
-#define NANOSIC_BRIDGE_V2_SIZE           offsetof(NANOSIC_HID_BRIDGE, read_ready)

@@ -5,6 +5,9 @@
  * devauth.mbn Trusted Application client for WN8012 magnetic keyboard cover
  * offline authentication (MiAuth cmd 0x2020).
  */
+#if defined(__clang__) && defined(__aarch64__) && defined(_MSC_VER)
+#pragma clang attribute push (__attribute__((target("nofp,nosimd"))), apply_to = function)
+#endif
 #include "win_nt_min.h"
 #include "win_file_log.h"
 #include "QcomTeeWire.h"
@@ -954,3 +957,7 @@ void qcom_devauth_shutdown(void) {
 
     __atomic_store_n(&g_auth.busy, 0, __ATOMIC_RELEASE);
 }
+
+#if defined(__clang__) && defined(__aarch64__) && defined(_MSC_VER)
+#pragma clang attribute pop
+#endif

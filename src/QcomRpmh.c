@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#if defined(__clang__) && defined(__aarch64__) && defined(_MSC_VER)
+#pragma clang attribute push (__attribute__((target("nofp,nosimd"))), apply_to = function)
+#endif
 #include "QcomRpmh.h"
 
 static uint16_t le16(const uint8_t *p) {return (uint16_t)(p[0] | (uint16_t)p[1] << 8);}
@@ -92,3 +95,7 @@ unsigned qcom_rpmh_finish(const QcomRscLayout *l, unsigned tcs, QcomRpmhWrite *w
     w[2] = (QcomRpmhWrite){base + l->cmd_enable, 0};
     return 3;
 }
+
+#if defined(__clang__) && defined(__aarch64__) && defined(_MSC_VER)
+#pragma clang attribute pop
+#endif

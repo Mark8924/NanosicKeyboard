@@ -141,7 +141,9 @@ DLLIMPORT NTSTATUS NTAPI KeWaitForMultipleObjects(
 #define IOCTL_NANOSIC_BIND_CHILD         0x00222000U
 #define NANOSIC_BRIDGE_MAGIC             0x4E534252U /* 'NSBR' */
 #define NANOSIC_BRIDGE_VERSION_V1        1U
-#define NANOSIC_BRIDGE_VERSION           2U
+#define NANOSIC_BRIDGE_VERSION_V2        2U
+#define NANOSIC_BRIDGE_VERSION_V3        3U
+#define NANOSIC_BRIDGE_VERSION           4U
 
 #define NANOSIC_VENDOR_ID                0x15D9U
 #define NANOSIC_PRODUCT_ID               0x00A3U
@@ -155,6 +157,7 @@ DLLIMPORT NTSTATUS NTAPI KeWaitForMultipleObjects(
 #define REPORT_ID_PTP_THQA               0x1DU
 #define REPORT_ID_PTP_MODE               0x1EU
 #define REPORT_ID_BACKLIGHT              0x1FU
+#define REPORT_ID_TP_SMOOTH              0x20U
 #define PTP_INPUT_MODE_MOUSE             0x00U
 #define PTP_INPUT_MODE_PTP               0x03U
 
@@ -172,6 +175,21 @@ typedef struct _NANOSIC_HID_BRIDGE {
     uint8_t  (*get_selective)(PVOID ctx);
     NTSTATUS (*set_backlight)(PVOID ctx, uint8_t level);
     NTSTATUS (*get_backlight)(PVOID ctx, uint8_t *level);
+    VOID    (*read_ready)(PVOID ctx);
+    BOOLEAN   tp_smooth_active; /* Immutable for this PDO generation */
+    NTSTATUS (*set_tp_smooth)(PVOID ctx, uint8_t enabled);
+    NTSTATUS (*get_tp_smooth)(PVOID ctx, uint8_t *enabled);
 } NANOSIC_HID_BRIDGE, *PNANOSIC_HID_BRIDGE;
 
 #define NANOSIC_BRIDGE_V1_SIZE           offsetof(NANOSIC_HID_BRIDGE, get_backlight)
+#define NANOSIC_BRIDGE_V2_SIZE           offsetof(NANOSIC_HID_BRIDGE, read_ready)
+#define NANOSIC_BRIDGE_V3_SIZE           offsetof(NANOSIC_HID_BRIDGE, tp_smooth_active)
+
+/* Older children hard-code their descriptor. Only bind matching scales. */
+static inline ULONG nanosic_bridge_version(size_t bytes, BOOLEAN smooth) {
+    if (bytes >= sizeof(NANOSIC_HID_BRIDGE)) return NANOSIC_BRIDGE_VERSION;
+    if (bytes >= NANOSIC_BRIDGE_V3_SIZE) return smooth ? NANOSIC_BRIDGE_VERSION_V3 : 0U;
+    if (smooth) return 0U;
+    if (bytes >= NANOSIC_BRIDGE_V2_SIZE) return NANOSIC_BRIDGE_VERSION_V2;
+    return bytes >= NANOSIC_BRIDGE_V1_SIZE ? NANOSIC_BRIDGE_VERSION_V1 : 0U;
+}

@@ -14,6 +14,7 @@
 #include "NanosicBridge.h"
 #include "Wn8030.h"
 
+#ifndef NANOSIC_BRIDGE_HOST_TEST
 /* Exact Microsoft Windows Precision Touchpad THQA Certification Blob (256 bytes) */
 static const uint8_t g_PtpThqaBlob[256] = {
     0xFC, 0x28, 0xFE, 0x84, 0x40, 0xCB, 0x9A, 0x87, 0x0D, 0xBE, 0x57, 0x3C, 0xB6, 0x70, 0x09, 0x88,
@@ -34,6 +35,8 @@ static const uint8_t g_PtpThqaBlob[256] = {
     0xCF, 0x17, 0xB7, 0xB8, 0xF4, 0xE1, 0x33, 0x08, 0x24, 0x8B, 0xC4, 0x43, 0xA5, 0xE5, 0x24, 0xC2
 };
 
+#endif
+
 #define PTP_FINGER_ITEM \
     0x05, 0x0D, 0x09, 0x22, 0xA1, 0x02, /* Usage Page (Digitizer), Usage (Finger), Collection (Logical) */ \
     0x15, 0x00, 0x25, 0x01, 0x35, 0x00, 0x45, 0x01, 0x55, 0x00, 0x65, 0x00, \
@@ -43,167 +46,49 @@ static const uint8_t g_PtpThqaBlob[256] = {
     0x75, 0x06, 0x95, 0x01, 0x81, 0x03, /*   Padding (6 bits) */ \
     0x09, 0x51, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x35, 0x00, 0x46, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, /* Contact ID */ \
     0x05, 0x01, 0x55, 0x0D, 0x65, 0x13, /*   Generic Desktop, UnitExp -3, English Linear (0.001 in) */ \
-    0x09, 0x30, 0x15, 0x00, 0x26, 0xE7, 0x0B, 0x35, 0x00, 0x46, 0x61, 0x0E, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, /* X: 0..3047, 3.681 in */ \
-    0x09, 0x31, 0x15, 0x00, 0x26, 0xEF, 0x07, 0x35, 0x00, 0x46, 0x89, 0x08, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, /* Y: 0..2031, 2.185 in */ \
+    0x09, 0x30, 0x15, 0x00, 0x26, PTP_X_MAX_LE, 0x35, 0x00, 0x46, 0x61, 0x0E, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, /* X, 3.681 in */ \
+    0x09, 0x31, 0x15, 0x00, 0x26, PTP_Y_MAX_LE, 0x35, 0x00, 0x46, 0x89, 0x08, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, /* Y, 2.185 in */ \
     0x55, 0x00, 0x65, 0x00, \
     0xC0
 
-/* Combined HID Report Descriptor (byte-for-byte identical to v2.5.4.0):
- *   1. Keyboard (0x05)
- *   2. Consumer Control (0x06)
- *   3. Windows 11 WHLK Precision Touchpad (0x19 input + 0x1B/0x1C/0x1D features)
- *   4. Precision Touchpad Configuration TLC (0x1E Input Mode feature)
- *   5. Standard Relative HID Mouse Fallback (0x1A input, 2-finger scroll + click)
- */
+#define PTP_X_MAX_LE 0xE7, 0x0B /* 3047 */
+#define PTP_Y_MAX_LE 0xEF, 0x07 /* 2031 */
 static const uint8_t g_NanosicReportDesc[] = {
-    /* ---- Collection 1: Keyboard (Report ID 0x05) ---- */
-    0x05, 0x01,        /* Usage Page (Generic Desktop Ctrls) */
-    0x09, 0x06,        /* Usage (Keyboard) */
-    0xA1, 0x01,        /* Collection (Application) */
-    0x85, REPORT_ID_KEYBOARD,
-    0x05, 0x07,        /*   Usage Page (Kbrd/Keypad) */
-    0x19, 0xE0, 0x29, 0xE7,
-    0x15, 0x00, 0x25, 0x01,
-    0x75, 0x01, 0x95, 0x08,
-    0x81, 0x02,        /*   Input (Modifiers) */
-    0x81, 0x03,        /*   Input (Reserved) */
-    0x95, 0x05, 0x05, 0x08,
-    0x19, 0x01, 0x29, 0x05,
-    0x91, 0x02,        /*   Output (LEDs: Num/Caps/Scroll/Compose/Kana) */
-    0x95, 0x01, 0x75, 0x03,
-    0x91, 0x01,        /*   Output (Padding) */
-    0x95, 0x06, 0x75, 0x08,
-    0x15, 0x00, 0x26, 0xA4, 0x00,
-    0x05, 0x07, 0x19, 0x00, 0x2A, 0xA4, 0x00,
-    0x81, 0x00,        /*   Input (6-key array) */
-    0xC0,
-
-    /* ---- Collection 2: Consumer Control (Report ID 0x06) ---- */
-    0x05, 0x0C,        /* Usage Page (Consumer) */
-    0x09, 0x01,        /* Usage (Consumer Control) */
-    0xA1, 0x01,        /* Collection (Application) */
-    0x85, REPORT_ID_CONSUMER,
-    0x19, 0x00, 0x2A, 0xFF, 0x02,
-    0x15, 0x00, 0x26, 0xFF, 0x02,
-    0x75, 0x10, 0x95, 0x01,
-    0x81, 0x00,        /*   Input (16-bit Consumer usage) */
-    0xC0,
-
-    /* ---- Collection 3: Windows Precision Touchpad (Report ID 0x19) ---- */
-    0x05, 0x0D,        /* Usage Page (Digitizer) */
-    0x09, 0x05,        /* Usage (Touch Pad) */
-    0xA1, 0x01,        /* Collection (Application) */
-    0x85, REPORT_ID_TOUCHPAD,
-    PTP_FINGER_ITEM,
-    PTP_FINGER_ITEM,
-    PTP_FINGER_ITEM,
-    /* Scan Time (16-bit, 100 us units) */
-    0x05, 0x0D,
-    0x55, 0x0C,        /*   Unit Exponent (-4) */
-    0x66, 0x01, 0x10,  /*   Unit (Seconds) */
-    0x15, 0x00, 0x27, 0xFF, 0xFF, 0x00, 0x00,
-    0x35, 0x00, 0x47, 0xFF, 0xFF, 0x00, 0x00,
-    0x75, 0x10, 0x95, 0x01,
-    0x09, 0x56,        /*   Usage (Scan Time) */
-    0x81, 0x02,
-    0x55, 0x00, 0x65, 0x00,
-    /* Contact Count (8-bit) */
-    0x09, 0x54,
-    0x15, 0x00, 0x25, 0x03, 0x35, 0x00, 0x45, 0x03,
-    0x75, 0x08, 0x95, 0x01,
-    0x81, 0x02,
-    /* Clickpad Button 1 (1 bit) + 7-bit pad */
-    0x05, 0x09, 0x09, 0x01,
-    0x15, 0x00, 0x25, 0x01, 0x35, 0x00, 0x45, 0x01,
-    0x75, 0x01, 0x95, 0x01,
-    0x81, 0x02,
-    0x75, 0x07, 0x95, 0x01,
-    0x81, 0x03,
-    /* Feature Report 0x1B: Contact Count Maximum (4 bits) + Button Type (1 bit) + 3-bit pad */
-    0x85, REPORT_ID_PTP_CAPS,
-    0x05, 0x0D,
-    0x09, 0x55,        /*   Contact Count Maximum */
-    0x15, 0x00, 0x25, 0x0F, 0x35, 0x00, 0x45, 0x0F,
-    0x75, 0x04, 0x95, 0x01,
-    0xB1, 0x02,
-    0x09, 0x59,        /*   Pad Type / Button Type (0 = ClickPad) */
-    0x15, 0x00, 0x25, 0x01, 0x35, 0x00, 0x45, 0x01,
-    0x75, 0x01, 0x95, 0x01,
-    0xB1, 0x02,
-    0x75, 0x03, 0x95, 0x01,
-    0xB1, 0x03,
-    /* Feature Report 0x1C: Selective Reporting (Surface Switch + Button Switch) */
-    0x85, REPORT_ID_PTP_SELECTIVE,
-    0x09, 0x57,        /*   Surface Switch */
-    0x09, 0x58,        /*   Button Switch */
-    0x15, 0x00, 0x25, 0x01,
-    0x75, 0x01, 0x95, 0x02,
-    0xB1, 0x02,
-    0x75, 0x06, 0x95, 0x01,
-    0xB1, 0x03,
-    /* Feature Report 0x1D: Windows PTP THQA Certification Blob (256 bytes) */
-    0x85, REPORT_ID_PTP_THQA,
-    0x06, 0x00, 0xFF,  /*   Usage Page (Vendor Defined 0xFF00) */
-    0x09, 0xC5,        /*   Usage (0xC5) */
-    0x15, 0x00, 0x26, 0xFF, 0x00,
-    0x75, 0x08, 0x96, 0x00, 0x01, /* Report Count (256) */
-    0xB1, 0x02,
-    0xC0,
-
-    /* ---- Collection 4: Precision Touchpad Configuration (Report ID 0x1E) ---- */
-    0x05, 0x0D,        /* Usage Page (Digitizer) */
-    0x09, 0x0E,        /* Usage (Configuration) */
-    0xA1, 0x01,        /* Collection (Application) */
-    0x85, REPORT_ID_PTP_MODE,
-    0x09, 0x23,        /*   Usage (Device Settings) */
-    0xA1, 0x02,        /*   Collection (Logical) */
-    0x09, 0x52,        /*     Usage (Input Mode) */
-    0x15, 0x00, 0x25, 0x0A,
-    0x75, 0x08, 0x95, 0x01,
-    0xB1, 0x02,        /*     Feature (Data,Var,Abs) */
-    0xC0,
-    0xC0,
-
-    /* ---- Collection 5: Standard Relative Mouse Fallback (Report ID 0x1A) ---- */
-    0x05, 0x01,        /* Usage Page (Generic Desktop) */
-    0x09, 0x02,        /* Usage (Mouse) */
-    0xA1, 0x01,        /* Collection (Application) */
-    0x85, REPORT_ID_MOUSE,
-    0x09, 0x01,        /*   Usage (Pointer) */
-    0xA1, 0x00,        /*   Collection (Physical) */
-    0x05, 0x09, 0x19, 0x01, 0x29, 0x02,
-    0x15, 0x00, 0x25, 0x01,
-    0x75, 0x01, 0x95, 0x02,
-    0x81, 0x02,        /*     Buttons 1..2 */
-    0x75, 0x06, 0x95, 0x01,
-    0x81, 0x03,        /*     Padding (6 bits) */
-    0x05, 0x01,
-    0x09, 0x30, 0x09, 0x31, /* X, Y */
-    0x16, 0x01, 0x80,  /*     Logical Min (-32767) */
-    0x26, 0xFF, 0x7F,  /*     Logical Max (32767) */
-    0x75, 0x10, 0x95, 0x02,
-    0x81, 0x06,        /*     Input (Data,Var,Rel) */
-    0x09, 0x38,        /*     Wheel */
-    0x15, 0x81, 0x25, 0x7F, /* Logical Min (-127), Max (127) */
-    0x75, 0x08, 0x95, 0x01,
-    0x81, 0x06,        /*     Input (Data,Var,Rel) */
-    0x05, 0x0C, 0x0A, 0x38, 0x02, /* AC Pan (Horizontal Wheel) */
-    0x81, 0x06,        /*     Input (Data,Var,Rel) */
-    0xC0,
-    0xC0,
-
-    /* ---- Collection 6: Keyboard Backlight (Vendor 0xFF56/0x01, Report ID 0x1F) ---- */
-    0x06, 0x56, 0xFF,  /* Usage Page (Vendor Defined 0xFF56) */
-    0x09, 0x01,        /* Usage (Keyboard Backlight Control) */
-    0xA1, 0x01,        /* Collection (Application) */
-    0x85, REPORT_ID_BACKLIGHT,
-    0x09, 0x02,        /*   Usage (Backlight Brightness Percentage 0..100) */
-    0x15, 0x00, 0x25, 0x64,
-    0x75, 0x08, 0x95, 0x01,
-    0xB1, 0x02,        /*   Feature (Data,Var,Abs) */
-    0xC0
+#include "NanosicReportDesc.inc"
 };
+#undef PTP_X_MAX_LE
+#undef PTP_Y_MAX_LE
 
+#define PTP_X_MAX_LE 0x38, 0x5F /* 24376 */
+#define PTP_Y_MAX_LE 0x78, 0x3F /* 16248 */
+static const uint8_t g_NanosicSmoothReportDesc[] = {
+#include "NanosicReportDesc.inc"
+};
+#undef PTP_X_MAX_LE
+#undef PTP_Y_MAX_LE
+#undef PTP_FINGER_ITEM
+
+_Static_assert(sizeof(g_NanosicReportDesc) == sizeof(g_NanosicSmoothReportDesc),
+               "Both modes must share the HID descriptor length");
+
+static NTSTATUS nanosic_smooth_feature(const NANOSIC_HID_BRIDGE *bridge, BOOLEAN set,
+                                       uint8_t *buf, ULONG len) {
+    if (!buf || len < 2U) return STATUS_BUFFER_TOO_SMALL;
+    if (buf[1] > 1U) return STATUS_INVALID_PARAMETER;
+    if (!bridge || !bridge->set_tp_smooth || !bridge->get_tp_smooth)
+        return STATUS_DEVICE_NOT_READY;
+    if (set) return bridge->set_tp_smooth(bridge->parent_ctx, buf[1]);
+
+    uint8_t enabled = 0;
+    NTSTATUS st = bridge->get_tp_smooth(bridge->parent_ctx, &enabled);
+    if (NT_SUCCESS(st)) {
+        buf[0] = REPORT_ID_TP_SMOOTH;
+        buf[1] = enabled;
+    }
+    return st;
+}
+
+#ifndef NANOSIC_BRIDGE_HOST_TEST
 static const HID_DESCRIPTOR g_NanosicHidDesc = {
     sizeof(HID_DESCRIPTOR), 0x21, 0x0100, 0x00, 0x01,
     { { 0x22, (USHORT)sizeof(g_NanosicReportDesc) } }
@@ -213,6 +98,7 @@ typedef struct _NANOSIC_HID_EXT {
     HID_READ_SLOT      read;
     NANOSIC_HID_BRIDGE bridge;
     BOOLEAN            bound;
+    BOOLEAN            tp_smooth_active;
 } NANOSIC_HID_EXT;
 
 static NANOSIC_HID_EXT *hid_ext(PDEVICE_OBJECT Dev) {
@@ -220,6 +106,7 @@ static NANOSIC_HID_EXT *hid_ext(PDEVICE_OBJECT Dev) {
 }
 
 static NTSTATUS NanosicHidBindParent(PDEVICE_OBJECT NextDev, NANOSIC_HID_BRIDGE *out) {
+    memset(out, 0, sizeof(*out));
     KEVENT ev;
     IO_STATUS_BLOCK iosb;
     KeInitializeEvent(&ev, NotificationEvent, FALSE);
@@ -244,17 +131,24 @@ static NTSTATUS NanosicHidBindParent(PDEVICE_OBJECT NextDev, NANOSIC_HID_BRIDGE 
         out->magic != NANOSIC_BRIDGE_MAGIC ||
         !out->parent_ctx || !out->attach_slot || !out->detach_slot)
         return STATUS_INVALID_DEVICE_REQUEST;
+    /* v1/v2 always emit native coordinates. v3 always emits 8x. */
     if (out->version == NANOSIC_BRIDGE_VERSION_V1) {
         out->get_backlight = NULL;
-    } else if (out->version != NANOSIC_BRIDGE_VERSION || iosb.Information < sizeof(*out)) {
+    } else if (out->version == NANOSIC_BRIDGE_VERSION_V2) {
+        if (iosb.Information < NANOSIC_BRIDGE_V2_SIZE) return STATUS_INVALID_DEVICE_REQUEST;
+    } else if (out->version == NANOSIC_BRIDGE_VERSION_V3) {
+        if (iosb.Information < NANOSIC_BRIDGE_V3_SIZE) return STATUS_INVALID_DEVICE_REQUEST;
+        out->tp_smooth_active = TRUE;
+    } else if (out->version != NANOSIC_BRIDGE_VERSION || iosb.Information < sizeof(*out) ||
+               !out->read_ready || !out->set_tp_smooth || !out->get_tp_smooth ||
+               out->tp_smooth_active > 1U) {
         return STATUS_INVALID_DEVICE_REQUEST;
     }
     return STATUS_SUCCESS;
 }
 
 static VOID NanosicHidStop(NANOSIC_HID_EXT *ext) {
-    if (ext->bound) {
-        ext->bound = FALSE;
+    if (__atomic_exchange_n(&ext->bound, FALSE, __ATOMIC_SEQ_CST)) {
         ext->bridge.detach_slot(ext->bridge.parent_ctx, ext->bridge.pdo_gen, &ext->read);
     }
     hid_stop_reads(&ext->read, STATUS_DEVICE_NOT_READY);
@@ -272,8 +166,8 @@ static NTSTATUS NanosicHidInternalIoctl(PDEVICE_OBJECT Dev, PIRP Irp) {
         *(HID_DESCRIPTOR *)Irp->UserBuffer = g_NanosicHidDesc;
         st = STATUS_SUCCESS; info = sizeof(g_NanosicHidDesc);
     } else if (code == IOCTL_HID_GET_REPORT_DESCRIPTOR && Irp->UserBuffer && out_len >= sizeof(g_NanosicReportDesc)) {
-        uint8_t *dst = (uint8_t *)Irp->UserBuffer;
-        for (size_t i = 0; i < sizeof(g_NanosicReportDesc); i++) dst[i] = g_NanosicReportDesc[i];
+        const uint8_t *desc = ext->tp_smooth_active ? g_NanosicSmoothReportDesc : g_NanosicReportDesc;
+        memcpy(Irp->UserBuffer, desc, sizeof(g_NanosicReportDesc));
         st = STATUS_SUCCESS; info = sizeof(g_NanosicReportDesc);
     } else if (code == IOCTL_HID_GET_DEVICE_ATTRIBUTES && Irp->UserBuffer && out_len >= sizeof(HID_DEVICE_ATTRIBUTES)) {
         HID_DEVICE_ATTRIBUTES *a = (HID_DEVICE_ATTRIBUTES *)Irp->UserBuffer;
@@ -292,6 +186,12 @@ static NTSTATUS NanosicHidInternalIoctl(PDEVICE_OBJECT Dev, PIRP Irp) {
             st = ext->bridge.set_capslock(ext->bridge.parent_ctx, (packet->reportBuffer[1] & 0x02U) != 0);
             if (NT_SUCCESS(st)) info = 2;
         }
+    } else if ((code == IOCTL_HID_SET_FEATURE || code == IOCTL_HID_GET_FEATURE) &&
+               Irp->UserBuffer && ((HID_XFER_PACKET *)Irp->UserBuffer)->reportId == REPORT_ID_TP_SMOOTH) {
+        HID_XFER_PACKET *packet = (HID_XFER_PACKET *)Irp->UserBuffer;
+        st = nanosic_smooth_feature(__atomic_load_n(&ext->bound, __ATOMIC_ACQUIRE) ? &ext->bridge : NULL,
+                                    code == IOCTL_HID_SET_FEATURE, packet->reportBuffer, packet->reportBufferLen);
+        if (NT_SUCCESS(st)) info = 2U;
     } else if (code == IOCTL_HID_SET_FEATURE && Irp->UserBuffer) {
         HID_XFER_PACKET *packet = (HID_XFER_PACKET *)Irp->UserBuffer;
         if (!packet->reportBuffer || packet->reportBufferLen < 2U) {
@@ -356,7 +256,11 @@ static NTSTATUS NanosicHidInternalIoctl(PDEVICE_OBJECT Dev, PIRP Irp) {
             st = STATUS_SUCCESS; info = 1U + sizeof(g_PtpThqaBlob);
         }
     } else if (code == IOCTL_HID_READ_REPORT) {
-        return hid_queue_read(&ext->read, Irp);
+        st = hid_queue_read(&ext->read, Irp);
+        if (st == STATUS_PENDING && __atomic_load_n(&ext->bound, __ATOMIC_ACQUIRE) &&
+            ext->bridge.read_ready)
+            ext->bridge.read_ready(ext->bridge.parent_ctx);
+        return st;
     }
 
     hid_complete_irp(Irp, st, info);
@@ -375,8 +279,9 @@ static NTSTATUS NanosicHidPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
             if (NT_SUCCESS(st)) {
                 st = NanosicHidBindParent(h->NextDeviceObject, &ext->bridge);
                 if (NT_SUCCESS(st)) {
+                    ext->tp_smooth_active = ext->bridge.tp_smooth_active;
                     hid_enable_read(&ext->read);
-                    ext->bound = TRUE;
+                    __atomic_store_n(&ext->bound, TRUE, __ATOMIC_RELEASE);
                     ext->bridge.attach_slot(ext->bridge.parent_ctx, ext->bridge.pdo_gen, &ext->read);
                 }
             }
@@ -429,6 +334,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     HID_MINIDRIVER_REGISTRATION reg = { 1, DriverObject, RegistryPath, sizeof(NANOSIC_HID_EXT), FALSE, {0} };
     return HidRegisterMinidriver(&reg);
 }
+
+#endif /* !NANOSIC_BRIDGE_HOST_TEST */
 
 #if defined(__clang__) && defined(__aarch64__) && defined(_MSC_VER)
 #pragma clang attribute pop
